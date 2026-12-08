@@ -1,13 +1,13 @@
 use eframe::egui::{self, ProgressBar, RichText, Ui};
 use pw_core::human_size;
 use pw_layout::{
-    Table,
+    PartitionEntry, Table,
     types::{gpt_attribute_names, is_hidden},
 };
-use pw_win::{Disk, Partition, PartitionEntry};
+use pw_win::{Disk, Partition};
 
 use crate::{
-    app::{Action, Selection},
+    app::Selection,
     disk_map::{fs_name, partition_name, used_fraction},
 };
 
@@ -29,24 +29,22 @@ fn bytes(n: u64) -> String {
     format!("{} ({n} bytes)", human_size(n))
 }
 
-pub fn show(ui: &mut Ui, disks: &[Disk], selection: Selection) -> Option<Action> {
+pub fn show(ui: &mut Ui, disks: &[Disk], selection: Selection) {
     match selection {
         Selection::None => {
-            ui.weak("Select a disk or partition to see its properties.");
-            None
+            ui.weak("Select a disk or partition to see its properties. Right-click one for what you can do with it.");
         }
-        Selection::Disk(d) => disk(ui, d, &disks[d]),
-        Selection::Partition(d, p) => partition(ui, d, p, &disks[d].partitions[p]),
+        Selection::Disk(d) => disk(ui, &disks[d]),
+        Selection::Partition(d, p) => partition(ui, &disks[d].partitions[p]),
         Selection::Free(d, offset, size) => {
             ui.heading("Unallocated space");
             ui.label(format!("Disk {}", disks[d].info.index));
             rows(ui, "free", &[("Starts at", bytes(offset)), ("Size", bytes(size))]);
-            None
         }
     }
 }
 
-fn disk(ui: &mut Ui, d: usize, disk: &Disk) -> Option<Action> {
+fn disk(ui: &mut Ui, disk: &Disk) {
     let info = &disk.info;
     ui.heading(format!("Disk {}", info.index));
     let mut r = vec![
@@ -80,11 +78,9 @@ fn disk(ui: &mut Ui, d: usize, disk: &Disk) -> Option<Action> {
         Err(e) => r.push(("Error", e.clone())),
     }
     rows(ui, "disk", &r);
-    ui.add_space(8.0);
-    ui.button("Health (SMART)…").clicked().then_some(Action::Health(d))
 }
 
-fn partition(ui: &mut Ui, d: usize, i: usize, p: &Partition) -> Option<Action> {
+fn partition(ui: &mut Ui, p: &Partition) {
     ui.heading(partition_name(p));
     let mut r = vec![("Type", p.type_name().to_string())];
     match &p.entry {
@@ -133,19 +129,4 @@ fn partition(ui: &mut Ui, d: usize, i: usize, p: &Partition) -> Option<Action> {
         ui.add_space(6.0);
         ui.add(ProgressBar::new(f).text(format!("{:.1}% used", f * 100.0)));
     }
-    ui.add_space(8.0);
-    let mounted = p.volume.is_some();
-    let mut action = None;
-    ui.horizontal(|ui| {
-        if ui.add_enabled(mounted, egui::Button::new("Explore…")).clicked() {
-            action = Some(Action::Explore(d, i));
-        }
-        if ui.add_enabled(mounted, egui::Button::new("Space analyzer…")).clicked() {
-            action = Some(Action::Analyze(d, i));
-        }
-    });
-    if !mounted {
-        ui.weak("Windows has not mounted this partition, so it cannot be browsed yet.");
-    }
-    action
 }

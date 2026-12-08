@@ -33,13 +33,17 @@ impl Volume {
     }
 }
 
-fn from_wide(buf: &[u16]) -> String {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+pub(crate) fn from_wide(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
 }
 
 fn mount_points(guid_path: &str) -> Vec<String> {
-    let name: Vec<u16> = guid_path.encode_utf16().chain([0]).collect();
+    let name = wide(guid_path);
     let mut buf = vec![0u16; 1024];
     let mut needed = 0u32;
     // SAFETY: `name` is NUL-terminated and `buf`'s length is passed with it.

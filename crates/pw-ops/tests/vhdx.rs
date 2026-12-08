@@ -1,0 +1,330 @@
+//! Runs Partition Witch against throwaway VHDX disks and checks the results with Windows' own tools.
+//! Real disks are never touched. Needs an elevated shell: `cargo test -p pw-ops -- --ignored --test-threads=1`.
+
+use std::{env, fs, path::PathBuf, process::Command, sync::atomic::AtomicBool, thread, time::Duration};
+
+use pw_core::MIB;
+use pw_fs::FsKind;
+use pw_layout::Style;
+use pw_ops::{FormatSpec, FsChoice, Operation, WipeMethod, execute, simulate};
+use pw_win::{Disk, check_volume, disk_info, free_letters, scan_disk, volumes};
+
+const DISK_MB: u32 = 512;
+
+fn run(program: &str, args: &[&str]) -> String {
+    let out = Command::new(program).args(args).output().expect("failed to start process");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{program} failed:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    stdout
+}
+
+fn diskpart(script: &str) -> String {
+    let file = env::temp_dir().join(format!("pw-diskpart-{}.txt", std::process::id()));
+    fs::write(&file, script).unwrap();
+    let out = run("diskpart", &["/s", file.to_str().unwrap()]);
+    fs::remove_file(file).ok();
+    out
+}
+
+fn powershell(command: &str) -> String {
+    run("powershell", &["-NoProfile", "-NonInteractive", "-Command", command])
+}
+
+struct TestDisk {
+    path: PathBuf,
+    index: u32,
+}
+
+impl TestDisk {
+    fn create(name: &str, layout: &str) -> Self {
+        let path = env::temp_dir().join(format!("pw-test-{name}-{}.vhdx", std::process::id()));
+        // Exists before any step can panic, so Drop always detaches and deletes the VHDX.
+        let mut disk = Self { path, index: u32::MAX };
+        let p = disk.path.display().to_string();
+        diskpart(&format!(
+            "create vdisk file=\"{p}\" maximum={DISK_MB} type=expandable\nselect vdisk file=\"{p}\"\nattach vdisk\nonline disk noerr\n{layout}\n"
+        ));
+        let number = powershell(&format!("(Get-DiskImage -ImagePath '{p}' | Get-Disk).Number"));
+        disk.index = number.trim().parse().expect("attached VHDX has no disk number");
+        thread::sleep(Duration::from_secs(3));
+        disk
+    }
+}
+
+impl Drop for TestDisk {
+    fn drop(&mut self) {
+        let p = self.path.display();
+        diskpart(&format!("select vdisk file=\"{p}\"\ndetach vdisk noerr\n"));
+        fs::remove_file(&self.path).ok();
+    }
+}
+
+struct WindowsView {
+    offset: u64,
+    size: u64,
+    fs: String,
+    label: String,
+    total: Option<u64>,
+    free: Option<u64>,
+}
+
+fn windows_view(index: u32) -> Vec<WindowsView> {
+    let out = powershell(&format!(
+        "Get-Disk -Number {index} | Get-Partition | Where-Object MbrType -notin 5, 15 | ForEach-Object {{ \
+           $v = $_ | Get-Volume -ErrorAction SilentlyContinue; \
+           '{{0}}|{{1}}|{{2}}|{{3}}|{{4}}|{{5}}' -f $_.Offset, $_.Size, $v.FileSystem, $v.FileSystemLabel, $v.Size, $v.SizeRemaining }}"
+    ));
+    out.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let f: Vec<&str> = l.trim().split('|').collect();
+            WindowsView {
+                offset: f[0].parse().unwrap(),
+                size: f[1].parse().unwrap(),
+                fs: f[2].to_string(),
+                label: f[3].to_string(),
+                total: f[4].parse().ok(),
+                free: f[5].parse().ok(),
+            }
+        })
+        .collect()
+}
+
+fn windows_fs_name(kind: FsKind) -> &'static str {
+    match kind {
+        FsKind::Fat12 | FsKind::Fat16 => "FAT",
+        other => other.name(),
+    }
+}
+
+/// Free bytes per the NTFS bitmap. Get-Volume's SizeRemaining is lower: it also subtracts NTFS's reserved clusters.
+fn ntfs_free_bytes(volume_path: &str) -> u64 {
+    let out = run("fsutil", &["fsinfo", "ntfsinfo", volume_path]);
+    let field = |name: &str| -> u64 {
+        let line = out.lines().find(|l| l.trim_start().starts_with(name)).unwrap_or_else(|| {
+            panic!(
+                "no {name} in:
+{out}"
+            )
+        });
+        let value = line.split_once(':').unwrap().1.split('(').next().unwrap();
+        value.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap()
+    };
+    field("Free Clusters") * field("Bytes Per Cluster")
+}
+
+fn close(ours: u64, theirs: u64) -> bool {
+    ours.abs_diff(theirs) <= (theirs / 100).max(1024 * 1024)
+}
+
+fn assert_matches_windows(index: u32) {
+    flush(index);
+    let ours = scan(index);
+    ours.table.as_ref().expect("partition table should be readable");
+    let theirs = windows_view(index);
+    let offsets = |mut o: Vec<(u64, u64)>| {
+        o.sort_unstable();
+        o.iter().map(|(a, b)| format!("{}+{}", a / MIB, b / MIB)).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        offsets(ours.partitions.iter().map(|p| (p.offset, p.size)).collect()),
+        offsets(theirs.iter().map(|w| (w.offset, w.size)).collect()),
+        "partitions in MiB, ours then Windows'"
+    );
+
+    for w in &theirs {
+        let p = ours.partitions.iter().find(|p| p.offset == w.offset).expect("partition at Windows' offset");
+        assert_eq!(p.size, w.size, "size of partition at {}", w.offset);
+        if w.fs.is_empty() {
+            continue;
+        }
+        let fs = p.fs.as_ref().expect("file system should be readable");
+        assert_eq!(windows_fs_name(fs.kind), w.fs, "file system at {}", w.offset);
+        assert_eq!(fs.label.as_deref().unwrap_or(""), w.label, "label at {}", w.offset);
+        let volume = p.volume.as_ref().expect("partition should map to its Windows volume");
+        let total = w.total.unwrap();
+        let free = if w.fs == "NTFS" { ntfs_free_bytes(&volume.guid_path) } else { w.free.unwrap() };
+        let our_total = fs.total_bytes.unwrap();
+        let our_used = fs.used_bytes.unwrap();
+        assert!(close(our_total, total), "{} capacity: ours {our_total}, Windows {total}", w.label);
+        assert!(close(our_used, total - free), "{} used: ours {our_used}, Windows {}", w.label, total - free);
+    }
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn gpt_disk_matches_windows() {
+    let disk = TestDisk::create(
+        "gpt",
+        "convert gpt\n\
+         create partition efi size=100\nformat quick fs=fat32 label=EFITEST\n\
+         create partition primary size=64\nformat quick fs=fat label=FAT16TEST\nremove noerr\n\
+         create partition primary size=100\nformat quick fs=exfat label=EXFATTEST\nremove noerr\n\
+         create partition primary\nformat quick fs=ntfs label=NTFSTEST\nremove noerr",
+    );
+    assert_matches_windows(disk.index);
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn mbr_disk_with_logical_partitions_matches_windows() {
+    let disk = TestDisk::create(
+        "mbr",
+        "convert mbr\n\
+         create partition primary size=100\nformat quick fs=ntfs label=PRIMARY\nactive\nremove noerr\n\
+         create partition extended\n\
+         create partition logical size=100\nformat quick fs=fat32 label=LOGICAL1\nremove noerr\n\
+         create partition logical\nformat quick fs=exfat label=LOGICAL2\nremove noerr",
+    );
+    assert_matches_windows(disk.index);
+}
+
+/// Makes Windows write out cached file system metadata, which we read straight from the disk.
+fn flush(index: u32) {
+    for v in volumes().iter().filter(|v| v.extents.iter().any(|e| e.disk == index)) {
+        let path = v.guid_path.trim_end_matches('\\');
+        if let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(path) {
+            f.sync_all().ok();
+        }
+    }
+}
+
+fn scan(index: u32) -> Disk {
+    scan_disk(disk_info(index).unwrap(), &volumes())
+}
+
+fn spec(fs: FsChoice, label: &str) -> Option<FormatSpec> {
+    Some(FormatSpec { fs, label: label.into(), cluster_size: None })
+}
+
+fn create(disk: u32, offset_mib: u64, size_mib: u64, logical: bool, format: Option<FormatSpec>) -> Operation {
+    Operation::Create { disk, offset: offset_mib * MIB, size: size_mib * MIB, logical, format, letter: None }
+}
+
+/// Plans `ops`, runs them, and checks that the disk ended up as planned, that Windows agrees, and that chkdsk
+/// finds every file system clean.
+fn run_ops(index: u32, ops: &[Operation]) -> Disk {
+    let planned = simulate(&[scan(index)], ops).expect("the plan should be valid").remove(0);
+    execute(ops, &mut |_| {}, &AtomicBool::new(false)).expect("the operations should succeed");
+    thread::sleep(Duration::from_secs(2));
+    flush(index);
+    let real = scan(index);
+    let layout = |d: &Disk| d.partitions.iter().map(|p| (p.offset, p.size)).collect::<Vec<_>>();
+    assert_eq!(layout(&real), layout(&planned), "partitions");
+    for (r, p) in real.partitions.iter().zip(&planned.partitions) {
+        let (r_fs, p_fs) = (r.fs.as_ref().unwrap(), p.fs.as_ref().unwrap());
+        if p_fs.kind == FsKind::Unknown {
+            continue;
+        }
+        assert_eq!((r_fs.kind, &r_fs.label), (p_fs.kind, &p_fs.label), "file system at {}", r.offset);
+        if p_fs.serial.is_some() {
+            assert_eq!(r_fs.serial, p_fs.serial, "serial number at {}", r.offset);
+        }
+        let letter = |v: &Option<pw_win::Volume>| v.as_ref().and_then(|v| v.letter().map(str::to_string));
+        assert_eq!(letter(&r.volume), letter(&p.volume), "drive letter at {}", r.offset);
+        if let Some(volume) = &r.volume {
+            let (clean, report) = check_volume(volume, false).unwrap();
+            assert!(clean, "chkdsk found problems at {}:\n{report}", r.offset);
+        }
+    }
+    assert_matches_windows(index);
+    real
+}
+
+fn windows_partition(index: u32, offset: u64, property: &str) -> String {
+    powershell(&format!("(Get-Partition -DiskNumber {index} | Where-Object Offset -eq {offset}).{property}"))
+        .trim()
+        .to_string()
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn gpt_operations() {
+    let disk = TestDisk::create("ops-gpt", "");
+    let d = disk.index;
+    run_ops(
+        d,
+        &[
+            Operation::Initialize { disk: d, style: Style::Gpt },
+            create(d, 1, 100, false, spec(FsChoice::Fat32, "pw fat32")),
+            create(d, 101, 100, false, spec(FsChoice::ExFat, "PW exFAT")),
+            create(d, 201, 150, false, spec(FsChoice::Ntfs, "PW NTFS")),
+            create(d, 351, 60, false, spec(FsChoice::Fat, "PW FAT16")),
+        ],
+    );
+    assert_eq!(powershell(&format!("(Get-Disk -Number {d}).PartitionStyle")).trim(), "GPT");
+
+    let letter = *free_letters().last().expect("a free drive letter");
+    run_ops(
+        d,
+        &[
+            Operation::SetLabel { disk: d, offset: MIB, label: "renamed".into() },
+            Operation::SetSerial { disk: d, offset: MIB, serial: 0x1234_ABCD },
+            Operation::SetSerial { disk: d, offset: 101 * MIB, serial: 0x0BAD_F00D },
+            Operation::SetSerial { disk: d, offset: 201 * MIB, serial: 0xCAFE_0001 },
+            Operation::Format { disk: d, offset: 351 * MIB, spec: spec(FsChoice::ExFat, "REFORMAT").unwrap() },
+            Operation::SetLetter { disk: d, offset: 201 * MIB, letter: Some(letter) },
+        ],
+    );
+    run_ops(
+        d,
+        &[
+            Operation::SetLetter { disk: d, offset: 201 * MIB, letter: None },
+            Operation::SetHidden { disk: d, offset: 101 * MIB, hidden: true },
+            Operation::Delete { disk: d, offset: MIB },
+        ],
+    );
+    assert_eq!(windows_partition(d, 101 * MIB, "IsHidden"), "True");
+
+    let all = run_ops(
+        d,
+        &[
+            Operation::WipePartition { disk: d, offset: 351 * MIB, method: WipeMethod::Random },
+            Operation::DeleteAll { disk: d },
+        ],
+    );
+    assert!(all.partitions.is_empty());
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn mbr_operations() {
+    let disk = TestDisk::create("ops-mbr", "");
+    let d = disk.index;
+    let planned = run_ops(
+        d,
+        &[
+            Operation::Initialize { disk: d, style: Style::Mbr },
+            create(d, 1, 100, false, spec(FsChoice::Ntfs, "PRIMARY")),
+            create(d, 101, 100, true, spec(FsChoice::Fat32, "LOGICAL1")),
+            create(d, 201, 100, true, spec(FsChoice::ExFat, "LOGICAL2")),
+            create(d, 301, 100, true, None),
+            Operation::SetActive { disk: d, offset: MIB, active: true },
+        ],
+    );
+    assert_eq!(powershell(&format!("(Get-Disk -Number {d}).PartitionStyle")).trim(), "MBR");
+    assert_eq!(windows_partition(d, MIB, "IsActive"), "True");
+    let logicals: Vec<u64> = planned.partitions[1..].iter().map(|p| p.offset).collect();
+    assert_eq!(logicals, [102 * MIB, 202 * MIB, 302 * MIB], "each logical partition follows its 1 MiB EBR");
+
+    run_ops(
+        d,
+        &[
+            Operation::Format { disk: d, offset: 302 * MIB, spec: spec(FsChoice::Fat32, "LAST").unwrap() },
+            Operation::SetHidden { disk: d, offset: 102 * MIB, hidden: true },
+            Operation::SetMbrType { disk: d, offset: 202 * MIB, type_id: 0x07 },
+            Operation::SetSerial { disk: d, offset: MIB, serial: 0xDEAD_BEEF },
+            Operation::ToPrimary { disk: d, offset: 302 * MIB },
+        ],
+    );
+    assert_eq!(windows_partition(d, 102 * MIB, "MbrType"), "28");
+    assert_eq!(windows_partition(d, 302 * MIB, "MbrType"), "12");
+
+    run_ops(
+        d,
+        &[Operation::ToLogical { disk: d, offset: 302 * MIB }, Operation::Delete { disk: d, offset: 202 * MIB }],
+    );
+    let wiped = run_ops(d, &[Operation::WipeDisk { disk: d, method: WipeMethod::Zeros }]);
+    assert!(wiped.partitions.is_empty());
+    assert_eq!(powershell(&format!("(Get-Disk -Number {d}).PartitionStyle")).trim(), "RAW");
+}

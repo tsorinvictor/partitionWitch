@@ -1,9 +1,12 @@
+mod actions;
 mod analyzer;
 mod app;
 mod details;
+mod dialogs;
 mod disk_map;
 mod explorer;
 mod health;
+mod tools;
 
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {

@@ -1,11 +1,14 @@
 mod exfat;
 mod ext;
 mod fat;
+mod format;
 mod ntfs;
 
 use std::io;
 
 use pw_core::{BlockDevice, MIB};
+
+pub use format::{FormatOptions, check_format, format_exfat, format_fat, set_serial, validate_label};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsKind {

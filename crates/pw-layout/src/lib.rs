@@ -1,9 +1,11 @@
+mod edit;
 mod gpt;
 mod mbr;
 pub mod types;
 
 use pw_core::BlockDevice;
 
+pub use edit::{Geometry, NewPartition, Style};
 pub use gpt::{Gpt, GptPartition};
 pub use mbr::{Mbr, MbrPartition};
 
@@ -13,6 +15,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("corrupt partition table: {0}")]
     Corrupt(String),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +24,44 @@ pub enum Table {
     Uninitialized,
     Mbr(Mbr),
     Gpt(Gpt),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartitionEntry {
+    Mbr(MbrPartition),
+    Gpt(GptPartition),
+}
+
+impl PartitionEntry {
+    pub fn first_lba(&self) -> u64 {
+        match self {
+            Self::Mbr(p) => p.first_lba,
+            Self::Gpt(p) => p.first_lba,
+        }
+    }
+
+    pub fn sectors(&self) -> u64 {
+        match self {
+            Self::Mbr(p) => p.sectors,
+            Self::Gpt(p) => p.sectors(),
+        }
+    }
+}
+
+impl Table {
+    /// Every partition that can hold a file system: MBR extended containers are left out.
+    pub fn data_partitions(&self) -> Vec<PartitionEntry> {
+        match self {
+            Self::Uninitialized => Vec::new(),
+            Self::Mbr(mbr) => mbr
+                .partitions
+                .iter()
+                .filter(|p| !types::is_extended(p.type_id))
+                .map(|p| PartitionEntry::Mbr(p.clone()))
+                .collect(),
+            Self::Gpt(gpt) => gpt.partitions.iter().map(|p| PartitionEntry::Gpt(p.clone())).collect(),
+        }
+    }
 }
 
 pub fn read_table(dev: &dyn BlockDevice) -> Result<Table, Error> {
@@ -58,6 +100,7 @@ mod tests {
         boot.bootable = true;
         Mbr {
             disk_signature: 0xDEADBEEF,
+            boot_code: (0..440).map(|i| i as u8).collect(),
             partitions: vec![
                 boot,
                 primary(0x0C, 6144, 2048),

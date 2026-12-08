@@ -1,45 +1,59 @@
-use std::io;
+use std::{io, sync::Mutex};
 
 pub const MIB: u64 = 1024 * 1024;
+pub const GIB: u64 = 1024 * MIB;
 
-/// Byte-addressed, read-only view of a disk or part of one. Offsets need no alignment.
+/// Byte-addressed view of a disk or part of one. Offsets need no alignment.
 pub trait BlockDevice: Send + Sync {
     fn size(&self) -> u64;
     fn sector_size(&self) -> u32;
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+    fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()>;
 
     fn read_vec(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         let mut buf = vec![0; len];
         self.read_at(offset, &mut buf)?;
         Ok(buf)
     }
+
+    /// Writes `len` bytes of `byte` in chunks, so large ranges need little memory.
+    fn fill(&self, offset: u64, len: u64, byte: u8) -> io::Result<()> {
+        let chunk = vec![byte; len.min(4 * MIB) as usize];
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(chunk.len() as u64) as usize;
+            self.write_at(offset + done, &chunk[..n])?;
+            done += n as u64;
+        }
+        Ok(())
+    }
 }
 
 fn check_range(offset: u64, len: usize, size: u64) -> io::Result<()> {
     match offset.checked_add(len as u64) {
         Some(end) if end <= size => Ok(()),
-        _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past end of device")),
+        _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "access past end of device")),
     }
 }
 
 pub struct MemDisk {
-    data: Vec<u8>,
+    data: Mutex<Vec<u8>>,
     sector_size: u32,
 }
 
 impl MemDisk {
     pub fn new(data: Vec<u8>, sector_size: u32) -> Self {
-        Self { data, sector_size }
+        Self { data: Mutex::new(data), sector_size }
     }
 
     pub fn data_mut(&mut self) -> &mut [u8] {
-        &mut self.data
+        self.data.get_mut().unwrap()
     }
 }
 
 impl BlockDevice for MemDisk {
     fn size(&self) -> u64 {
-        self.data.len() as u64
+        self.data.lock().unwrap().len() as u64
     }
 
     fn sector_size(&self) -> u32 {
@@ -47,9 +61,18 @@ impl BlockDevice for MemDisk {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        check_range(offset, buf.len(), self.size())?;
+        let data = self.data.lock().unwrap();
+        check_range(offset, buf.len(), data.len() as u64)?;
         let start = offset as usize;
-        buf.copy_from_slice(&self.data[start..start + buf.len()]);
+        buf.copy_from_slice(&data[start..start + buf.len()]);
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        let mut data = self.data.lock().unwrap();
+        check_range(offset, buf.len(), data.len() as u64)?;
+        let start = offset as usize;
+        data[start..start + buf.len()].copy_from_slice(buf);
         Ok(())
     }
 }
@@ -79,6 +102,11 @@ impl BlockDevice for Slice<'_> {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         check_range(offset, buf.len(), self.size)?;
         self.dev.read_at(self.offset + offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        check_range(offset, buf.len(), self.size)?;
+        self.dev.write_at(self.offset + offset, buf)
     }
 }
 
@@ -151,6 +179,17 @@ mod tests {
         let slice = Slice::new(&disk, 1024, 512);
         assert_eq!(slice.read_vec(0, 2).unwrap(), vec![0, 1]);
         assert!(slice.read_vec(511, 2).is_err());
+        slice.write_at(510, &[7, 7]).unwrap();
+        assert_eq!(disk.read_vec(1534, 2).unwrap(), vec![7, 7]);
+        assert!(slice.write_at(511, &[0, 0]).is_err());
+    }
+
+    #[test]
+    fn fill_covers_exactly_the_range() {
+        let disk = MemDisk::new(vec![1; 10 * MIB as usize], 512);
+        disk.fill(10, 5 * MIB, 0).unwrap();
+        assert_eq!(disk.read_vec(9, 1).unwrap(), vec![1]);
+        assert_eq!(disk.read_vec(10 + 5 * MIB - 1, 2).unwrap(), vec![0, 1]);
     }
 
     #[test]

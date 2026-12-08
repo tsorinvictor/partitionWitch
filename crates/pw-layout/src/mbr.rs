@@ -4,6 +4,7 @@ use crate::{Error, types::is_extended};
 
 const MAX_LOGICAL: usize = 256;
 const ENTRY_TABLE: usize = 446;
+const BOOT_CODE_LEN: usize = 440;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MbrPartition {
@@ -25,6 +26,8 @@ impl MbrPartition {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mbr {
     pub disk_signature: u32,
+    /// The first 440 bytes of sector 0, kept so that rewriting the table leaves the disk bootable.
+    pub boot_code: Vec<u8>,
     pub partitions: Vec<MbrPartition>,
 }
 
@@ -93,10 +96,19 @@ impl Mbr {
             }
         }
 
-        Ok(Self { disk_signature: u32_at(sector0, 440), partitions })
+        Ok(Self { disk_signature: u32_at(sector0, 440), boot_code: sector0[..BOOT_CODE_LEN].to_vec(), partitions })
     }
 
-    /// A fresh MBR (no boot code) plus one EBR per logical partition, as `(lba, sector)` pairs.
+    pub fn new(disk_signature: u32) -> Self {
+        Self { disk_signature, boot_code: vec![0; BOOT_CODE_LEN], partitions: Vec::new() }
+    }
+
+    pub fn extended(&self) -> Option<&MbrPartition> {
+        self.partitions.iter().find(|p| !p.is_logical() && is_extended(p.type_id))
+    }
+
+    /// Sector 0 plus the EBR chain, as `(lba, sector)` pairs. An extended partition always gets an EBR at its
+    /// start, even an empty one, so that a stale chain left by deleted logical partitions is cut off.
     pub fn to_sectors(&self, sector_size: u32) -> Vec<(u64, Vec<u8>)> {
         let blank = || {
             let mut s = vec![0u8; sector_size as usize];
@@ -105,22 +117,28 @@ impl Mbr {
             s
         };
         let mut mbr = blank();
+        mbr[..BOOT_CODE_LEN].copy_from_slice(&self.boot_code[..BOOT_CODE_LEN]);
         mbr[440..444].copy_from_slice(&self.disk_signature.to_le_bytes());
-
-        let (primaries, logicals): (Vec<_>, Vec<_>) = self.partitions.iter().partition(|p| !p.is_logical());
-        let ext_start = primaries.iter().find(|p| is_extended(p.type_id)).map(|p| p.first_lba);
-        for (i, p) in primaries.iter().take(4).enumerate() {
+        let primaries = self.partitions.iter().filter(|p| !p.is_logical());
+        for (i, p) in primaries.take(4).enumerate() {
             write_entry(&mut mbr, i, p.bootable, p.type_id, p.first_lba, p.sectors);
         }
 
         let mut sectors = vec![(0, mbr)];
-        let Some(ext_start) = ext_start else { return sectors };
-        for (i, p) in logicals.iter().enumerate() {
-            let ebr_lba = p.ebr_lba.unwrap();
+        let Some(ext_start) = self.extended().map(|p| p.first_lba) else { return sectors };
+        let mut logicals: Vec<_> = self.partitions.iter().filter(|p| p.is_logical()).collect();
+        logicals.sort_by_key(|p| p.ebr_lba);
+        let mut chain: Vec<(u64, Option<&MbrPartition>)> =
+            logicals.iter().map(|p| (p.ebr_lba.unwrap(), Some(*p))).collect();
+        if chain.first().map(|c| c.0) != Some(ext_start) {
+            chain.insert(0, (ext_start, None));
+        }
+        for (i, &(ebr_lba, logical)) in chain.iter().enumerate() {
             let mut ebr = blank();
-            write_entry(&mut ebr, 0, p.bootable, p.type_id, p.first_lba - ebr_lba, p.sectors);
-            if let Some(next) = logicals.get(i + 1) {
-                let next_ebr = next.ebr_lba.unwrap();
+            if let Some(p) = logical {
+                write_entry(&mut ebr, 0, p.bootable, p.type_id, p.first_lba - ebr_lba, p.sectors);
+            }
+            if let Some(&(next_ebr, Some(next))) = chain.get(i + 1) {
                 let span = next.first_lba + next.sectors - next_ebr;
                 write_entry(&mut ebr, 1, false, 0x05, next_ebr - ext_start, span);
             }

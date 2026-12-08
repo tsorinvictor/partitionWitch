@@ -1,0 +1,443 @@
+use pw_fs::{FsInfo, FsKind, check_format, validate_label};
+use pw_layout::{
+    NewPartition, PartitionEntry, Table,
+    types::{GPT_BASIC_DATA, GPT_EFI_SYSTEM, GPT_WINDOWS_RECOVERY, is_hidden},
+};
+use pw_win::{Disk, Partition, Volume, free_letters};
+
+use crate::{FormatSpec, Operation};
+
+const PROTECTED: &str = "Windows runs or starts from this partition, so it cannot be changed while Windows is running.";
+
+/// The partition Windows runs from, and the EFI system partition it boots from.
+pub fn is_protected(disk: &Disk, p: &Partition) -> bool {
+    p.is_system || (p.is_efi_system() && disk.has_system())
+}
+
+fn partition_at(disk: &Disk, offset: u64) -> Result<usize, String> {
+    disk.partitions
+        .iter()
+        .position(|p| p.offset == offset)
+        .ok_or_else(|| format!("Disk {} has no partition at byte {offset}.", disk.info.index))
+}
+
+fn changeable(disk: &Disk, offset: u64) -> Result<usize, String> {
+    let i = partition_at(disk, offset)?;
+    if is_protected(disk, &disk.partitions[i]) { Err(PROTECTED.into()) } else { Ok(i) }
+}
+
+fn table_of(disk: &Disk) -> Result<Table, String> {
+    disk.table.clone().map_err(|e| format!("Disk {} cannot be read: {e}", disk.info.index))
+}
+
+fn unformatted() -> FsInfo {
+    FsInfo { kind: FsKind::Unknown, label: None, serial: None, cluster_size: None, total_bytes: None, used_bytes: None }
+}
+
+/// Re-derives the partition list from `table`, keeping what is known about partitions that did not move.
+fn rebuild(disk: &mut Disk, table: Table) {
+    let ss = disk.info.sector_size as u64;
+    let old = std::mem::take(&mut disk.partitions);
+    disk.partitions = table
+        .data_partitions()
+        .into_iter()
+        .map(|entry| {
+            let (offset, size) = (entry.first_lba() * ss, entry.sectors() * ss);
+            match old.iter().find(|p| p.offset == offset) {
+                Some(p) => Partition { entry, size, ..p.clone() },
+                None => Partition { offset, size, entry, fs: Ok(unformatted()), volume: None, is_system: false },
+            }
+        })
+        .collect();
+    disk.table = Ok(table);
+}
+
+fn check_spec(spec: &FormatSpec, size: u64, sector_size: u32) -> Result<(FsKind, String), String> {
+    let kind = check_format(spec.fs.kind(), size, sector_size, spec.cluster_size)?;
+    Ok((kind, validate_label(kind, &spec.label)?))
+}
+
+fn planned_fs(kind: FsKind, label: String, spec: &FormatSpec, size: u64) -> FsInfo {
+    FsInfo {
+        kind,
+        label: Some(label).filter(|l| !l.is_empty()),
+        serial: None,
+        cluster_size: spec.cluster_size,
+        total_bytes: Some(size),
+        used_bytes: Some(0),
+    }
+}
+
+/// The MBR type Windows expects for `kind`, kept hidden if `current` was a hidden type.
+fn mbr_type_for(kind: FsKind, current: u8) -> u8 {
+    let visible = match kind {
+        FsKind::Fat12 => 0x01,
+        FsKind::Fat16 => 0x0E,
+        FsKind::Fat32 => 0x0C,
+        _ => 0x07,
+    };
+    if is_hidden(current) && current != 0x27 { visible | 0x10 } else { visible }
+}
+
+fn letters_in(disks: &[Disk]) -> Vec<char> {
+    disks.iter().flat_map(|d| &d.partitions).filter_map(|p| p.volume.as_ref()?.letter()?.chars().next()).collect()
+}
+
+/// Letters a partition can be given: free on the system once the queued changes are taken into account.
+pub fn available_letters(real: &[Disk], planned: &[Disk]) -> Vec<char> {
+    let free = free_letters();
+    let on_disks = letters_in(real);
+    let taken = letters_in(planned);
+    ('C'..='Z').filter(|c| (free.contains(c) || on_disks.contains(c)) && !taken.contains(c)).collect()
+}
+
+fn with_letter(volume: Option<&Volume>, letter: Option<char>) -> Option<Volume> {
+    let mut v =
+        volume.cloned().unwrap_or(Volume { guid_path: String::new(), mount_points: Vec::new(), extents: Vec::new() });
+    v.mount_points.retain(|m| !(m.len() == 3 && m.ends_with(":\\")));
+    if let Some(l) = letter {
+        v.mount_points.insert(0, format!("{l}:\\"));
+    }
+    (volume.is_some() || letter.is_some()).then_some(v)
+}
+
+/// Applies `op` to the in-memory disks, or explains why it cannot be done.
+pub fn apply(disks: &mut [Disk], op: &Operation) -> Result<(), String> {
+    if let Operation::Create { letter: Some(l), .. } | Operation::SetLetter { letter: Some(l), .. } = op
+        && letters_in(disks).contains(l)
+    {
+        return Err(format!("The letter {l}: is already in use."));
+    }
+    let disk = disks
+        .iter_mut()
+        .find(|d| d.info.index == op.disk())
+        .ok_or_else(|| format!("Disk {} was not found.", op.disk()))?;
+    let geo = disk.geometry();
+    let ss = geo.sector_size as u64;
+
+    match op {
+        Operation::Initialize { style, .. } => {
+            if !matches!(disk.table, Ok(Table::Uninitialized)) {
+                return Err(format!("Disk {} is already initialized.", disk.info.index));
+            }
+            rebuild(disk, Table::new(*style, geo).map_err(|e| e.to_string())?);
+        }
+        Operation::Create { offset, size, logical, format, letter, .. } => {
+            if offset % ss != 0 || size % ss != 0 {
+                return Err("The partition must start and end on a sector boundary.".into());
+            }
+            let mut table = table_of(disk)?;
+            let new = NewPartition {
+                first_lba: offset / ss,
+                sectors: size / ss,
+                logical: *logical,
+                mbr_type: 0x07,
+                gpt_type: GPT_BASIC_DATA,
+                name: "Basic data partition".into(),
+            };
+            let first_lba = table.add(new, geo).map_err(|e| e.to_string())?;
+            let part_size = table.data_partitions().iter().find(|p| p.first_lba() == first_lba).unwrap().sectors() * ss;
+            let fs = match format {
+                Some(spec) => {
+                    let (kind, label) = check_spec(spec, part_size, geo.sector_size)?;
+                    if matches!(table, Table::Mbr(_)) {
+                        table.set_mbr_type(first_lba, mbr_type_for(kind, 0)).map_err(|e| e.to_string())?;
+                    }
+                    planned_fs(kind, label, spec, part_size)
+                }
+                None => unformatted(),
+            };
+            rebuild(disk, table);
+            let p = disk.partitions.iter_mut().find(|p| p.offset == first_lba * ss).unwrap();
+            p.fs = Ok(fs);
+            p.volume = with_letter(None, *letter);
+        }
+        Operation::Delete { offset, .. } => {
+            changeable(disk, *offset)?;
+            let mut table = table_of(disk)?;
+            table.remove(offset / ss).map_err(|e| e.to_string())?;
+            rebuild(disk, table);
+        }
+        Operation::DeleteAll { .. } | Operation::WipeDisk { .. } => {
+            if disk.partitions.iter().any(|p| is_protected(disk, p)) {
+                return Err(PROTECTED.replace("this partition", "this disk"));
+            }
+            match op {
+                Operation::WipeDisk { .. } => {
+                    disk.table = Ok(Table::Uninitialized);
+                    disk.partitions.clear();
+                }
+                _ => {
+                    let mut table = table_of(disk)?;
+                    table.clear();
+                    rebuild(disk, table);
+                }
+            }
+        }
+        Operation::Format { offset, spec, .. } => {
+            let i = changeable(disk, *offset)?;
+            let (kind, label) = check_spec(spec, disk.partitions[i].size, geo.sector_size)?;
+            let mut table = table_of(disk)?;
+            let lba = offset / ss;
+            match &disk.partitions[i].entry {
+                PartitionEntry::Mbr(m) => table.set_mbr_type(lba, mbr_type_for(kind, m.type_id)),
+                PartitionEntry::Gpt(g)
+                    if ![GPT_BASIC_DATA, GPT_EFI_SYSTEM, GPT_WINDOWS_RECOVERY].contains(&g.type_guid) =>
+                {
+                    table.set_gpt_type(lba, GPT_BASIC_DATA)
+                }
+                PartitionEntry::Gpt(_) => Ok(()),
+            }
+            .map_err(|e| e.to_string())?;
+            rebuild(disk, table);
+            let i = partition_at(disk, *offset)?;
+            let p = &mut disk.partitions[i];
+            p.fs = Ok(planned_fs(kind, label, spec, p.size));
+        }
+        Operation::SetLabel { offset, label, .. } => {
+            let i = partition_at(disk, *offset)?;
+            let fs = disk.partitions[i].fs.as_mut().map_err(|_| "The file system cannot be read.".to_string())?;
+            fs.label = Some(validate_label(fs.kind, label)?).filter(|l| !l.is_empty());
+        }
+        Operation::SetLetter { offset, letter, .. } => {
+            let i = changeable(disk, *offset)?;
+            let p = &mut disk.partitions[i];
+            p.volume = with_letter(p.volume.as_ref(), *letter);
+        }
+        Operation::SetActive { offset, active, .. } => {
+            changeable(disk, *offset)?;
+            if disk.has_system() {
+                return Err(
+                    "Changing the active partition on the disk Windows runs from could stop it from starting.".into()
+                );
+            }
+            let mut table = table_of(disk)?;
+            table.set_active(offset / ss, *active).map_err(|e| e.to_string())?;
+            rebuild(disk, table);
+        }
+        Operation::SetHidden { offset, hidden, .. } => {
+            changeable(disk, *offset)?;
+            let mut table = table_of(disk)?;
+            table.set_hidden(offset / ss, *hidden).map_err(|e| e.to_string())?;
+            rebuild(disk, table);
+            if *hidden {
+                let i = partition_at(disk, *offset)?;
+                disk.partitions[i].volume = None;
+            }
+        }
+        Operation::SetMbrType { offset, type_id, .. } => {
+            changeable(disk, *offset)?;
+            let mut table = table_of(disk)?;
+            table.set_mbr_type(offset / ss, *type_id).map_err(|e| e.to_string())?;
+            rebuild(disk, table);
+        }
+        Operation::SetGptType { offset, type_guid, .. } => {
+            changeable(disk, *offset)?;
+            let mut table = table_of(disk)?;
+            table.set_gpt_type(offset / ss, *type_guid).map_err(|e| e.to_string())?;
+            rebuild(disk, table);
+        }
+        Operation::SetSerial { offset, serial, .. } => {
+            let i = changeable(disk, *offset)?;
+            let fs = disk.partitions[i].fs.as_mut().map_err(|_| "The file system cannot be read.".to_string())?;
+            if !matches!(fs.kind, FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 | FsKind::ExFat | FsKind::Ntfs) {
+                return Err(format!("{} volumes have no serial number to change.", fs.kind.name()));
+            }
+            fs.serial = Some(format!("{:04X}-{:04X}", serial >> 16, serial & 0xFFFF));
+        }
+        Operation::ToLogical { offset, .. } | Operation::ToPrimary { offset, .. } => {
+            changeable(disk, *offset)?;
+            let mut table = table_of(disk)?;
+            let result = match op {
+                Operation::ToLogical { .. } => table.to_logical(offset / ss),
+                _ => table.to_primary(offset / ss),
+            };
+            result.map_err(|e| e.to_string())?;
+            rebuild(disk, table);
+        }
+        Operation::WipePartition { offset, .. } => {
+            let i = changeable(disk, *offset)?;
+            disk.partitions[i].fs = Ok(unformatted());
+        }
+    }
+    Ok(())
+}
+
+/// The disks as they will be once `ops` have run, or the first step that cannot be done.
+pub fn simulate(disks: &[Disk], ops: &[Operation]) -> Result<Vec<Disk>, String> {
+    let mut planned = disks.to_vec();
+    for (i, op) in ops.iter().enumerate() {
+        apply(&mut planned, op).map_err(|e| format!("Step {}: {e}", i + 1))?;
+    }
+    Ok(planned)
+}
+
+#[cfg(test)]
+mod tests {
+    use pw_core::MIB;
+    use pw_layout::Style;
+    use pw_win::DiskInfo;
+
+    use super::*;
+    use crate::{FsChoice, WipeMethod};
+
+    fn disk(index: u32, mib: u64, table: Table) -> Disk {
+        let info = DiskInfo {
+            index,
+            vendor: String::new(),
+            model: "Test".into(),
+            serial: String::new(),
+            firmware: String::new(),
+            bus: "Virtual",
+            removable: false,
+            ssd: None,
+            size: mib * MIB,
+            sector_size: 512,
+            physical_sector_size: None,
+        };
+        Disk { info, table: Ok(table), partitions: Vec::new() }
+    }
+
+    fn spec(fs: FsChoice, label: &str) -> FormatSpec {
+        FormatSpec { fs, label: label.into(), cluster_size: None }
+    }
+
+    fn create(offset_mib: u64, size_mib: u64, format: Option<FormatSpec>) -> Operation {
+        Operation::Create {
+            disk: 1,
+            offset: offset_mib * MIB,
+            size: size_mib * MIB,
+            logical: false,
+            format,
+            letter: None,
+        }
+    }
+
+    fn system_disk() -> Vec<Disk> {
+        let mut disks = simulate(
+            &[disk(1, 500, Table::Uninitialized)],
+            &[
+                Operation::Initialize { disk: 1, style: Style::Gpt },
+                create(1, 100, Some(spec(FsChoice::Fat32, "EFI"))),
+                create(101, 300, Some(spec(FsChoice::Ntfs, "Windows"))),
+            ],
+        )
+        .unwrap();
+        disks[0].partitions[0].entry = match &disks[0].partitions[0].entry {
+            PartitionEntry::Gpt(g) => {
+                PartitionEntry::Gpt(pw_layout::GptPartition { type_guid: GPT_EFI_SYSTEM, ..g.clone() })
+            }
+            other => other.clone(),
+        };
+        disks[0].partitions[1].is_system = true;
+        disks
+    }
+
+    #[test]
+    fn initialize_then_create_and_format() {
+        let disks = vec![disk(1, 500, Table::Uninitialized)];
+        assert!(simulate(&disks, &[create(1, 100, None)]).is_err(), "not initialized yet");
+        let ops = [
+            Operation::Initialize { disk: 1, style: Style::Gpt },
+            create(1, 100, Some(spec(FsChoice::Fat32, "photos"))),
+            create(101, 50, None),
+        ];
+        let planned = simulate(&disks, &ops).unwrap();
+        let parts = &planned[0].partitions;
+        assert_eq!(parts.len(), 2);
+        let fs = parts[0].fs.as_ref().unwrap();
+        assert_eq!((fs.kind, fs.label.as_deref()), (FsKind::Fat32, Some("PHOTOS")));
+        assert_eq!(parts[1].fs.as_ref().unwrap().kind, FsKind::Unknown);
+        assert!(disks[0].partitions.is_empty(), "the real disks are untouched");
+    }
+
+    #[test]
+    fn bad_formats_are_refused_up_front() {
+        let disks = vec![disk(1, 500, Table::Uninitialized)];
+        let init = Operation::Initialize { disk: 1, style: Style::Mbr };
+        let err = simulate(&disks, &[init.clone(), create(1, 16, Some(spec(FsChoice::Fat32, "")))]).unwrap_err();
+        assert!(err.starts_with("Step 2:"), "{err}");
+        assert!(simulate(&disks, &[init, create(1, 100, Some(spec(FsChoice::Fat32, "a/b")))]).is_err());
+    }
+
+    #[test]
+    fn mbr_types_follow_the_file_system() {
+        let disks = vec![disk(1, 500, Table::Uninitialized)];
+        let mut ops =
+            vec![Operation::Initialize { disk: 1, style: Style::Mbr }, create(1, 100, Some(spec(FsChoice::Fat32, "")))];
+        let planned = simulate(&disks, &ops).unwrap();
+        assert!(matches!(&planned[0].partitions[0].entry, PartitionEntry::Mbr(m) if m.type_id == 0x0C));
+        ops.push(Operation::SetHidden { disk: 1, offset: MIB, hidden: true });
+        ops.push(Operation::Format { disk: 1, offset: MIB, spec: spec(FsChoice::Ntfs, "") });
+        let planned = simulate(&disks, &ops).unwrap();
+        assert!(matches!(&planned[0].partitions[0].entry, PartitionEntry::Mbr(m) if m.type_id == 0x17));
+    }
+
+    #[test]
+    fn system_partitions_are_protected() {
+        let disks = system_disk();
+        let efi = MIB;
+        let windows = 101 * MIB;
+        for op in [
+            Operation::Delete { disk: 1, offset: windows },
+            Operation::Delete { disk: 1, offset: efi },
+            Operation::Format { disk: 1, offset: windows, spec: spec(FsChoice::Ntfs, "") },
+            Operation::SetLetter { disk: 1, offset: windows, letter: Some('Q') },
+            Operation::WipePartition { disk: 1, offset: windows, method: WipeMethod::Zeros },
+            Operation::DeleteAll { disk: 1 },
+            Operation::WipeDisk { disk: 1, method: WipeMethod::Zeros },
+        ] {
+            assert!(simulate(&disks, std::slice::from_ref(&op)).is_err(), "{op:?} should be refused");
+        }
+        let renamed =
+            simulate(&disks, &[Operation::SetLabel { disk: 1, offset: windows, label: "Main".into() }]).unwrap();
+        assert_eq!(renamed[0].partitions[1].fs.as_ref().unwrap().label.as_deref(), Some("Main"));
+        assert!(simulate(&disks, &[create(401, 50, None)]).is_ok(), "free space on the system disk is fine");
+    }
+
+    #[test]
+    fn letters_cannot_be_shared() {
+        let disks = vec![disk(1, 500, Table::Uninitialized)];
+        let with = |offset: u64, letter| Operation::Create {
+            disk: 1,
+            offset: offset * MIB,
+            size: 50 * MIB,
+            logical: false,
+            format: None,
+            letter: Some(letter),
+        };
+        let init = Operation::Initialize { disk: 1, style: Style::Gpt };
+        assert!(simulate(&disks, &[init.clone(), with(1, 'Q'), with(60, 'Q')]).is_err());
+        let moved =
+            [init, with(1, 'Q'), Operation::SetLetter { disk: 1, offset: MIB, letter: Some('R') }, with(60, 'Q')];
+        let planned = simulate(&disks, &moved).unwrap();
+        assert_eq!(letters_in(&planned), vec!['R', 'Q']);
+    }
+
+    #[test]
+    fn delete_and_recreate_in_place() {
+        let disks = vec![disk(1, 500, Table::Uninitialized)];
+        let ops = [
+            Operation::Initialize { disk: 1, style: Style::Mbr },
+            create(1, 100, Some(spec(FsChoice::ExFat, "old"))),
+            Operation::Delete { disk: 1, offset: MIB },
+            create(1, 100, None),
+        ];
+        let planned = simulate(&disks, &ops).unwrap();
+        assert_eq!(planned[0].partitions[0].fs.as_ref().unwrap().kind, FsKind::Unknown);
+    }
+
+    #[test]
+    fn wiping_a_disk_leaves_it_uninitialized() {
+        let disks = vec![disk(1, 500, Table::Uninitialized)];
+        let ops = [
+            Operation::Initialize { disk: 1, style: Style::Gpt },
+            create(1, 100, None),
+            Operation::WipeDisk { disk: 1, method: WipeMethod::Zeros },
+            Operation::Initialize { disk: 1, style: Style::Mbr },
+        ];
+        let planned = simulate(&disks, &ops).unwrap();
+        assert!(matches!(planned[0].table, Ok(Table::Mbr(_))));
+        assert!(planned[0].partitions.is_empty());
+    }
+}

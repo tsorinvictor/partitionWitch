@@ -4,7 +4,7 @@ use pw_fs::FsKind;
 use pw_layout::Table;
 use pw_win::{Disk, Partition};
 
-use crate::app::Selection;
+use crate::app::{Action, Selection};
 
 const HEIGHT: f32 = 64.0;
 const MIN_SEGMENT: f32 = 64.0;
@@ -84,12 +84,17 @@ pub fn used_fraction(p: &Partition) -> Option<f32> {
     (total > 0).then(|| (used as f64 / total as f64).clamp(0.0, 1.0) as f32)
 }
 
-pub fn show(ui: &mut Ui, disk_index: usize, disk: &Disk, selection: &mut Selection) {
+/// Draws the disk as a bar of segments. `menu` fills a segment's context menu.
+pub fn show(
+    ui: &mut Ui,
+    disk_index: usize,
+    disk: &Disk,
+    selection: &mut Selection,
+    menu: impl Fn(&mut Ui, Selection) -> Option<Action>,
+) -> Option<Action> {
     let segs = segments(disk);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
-    if segs.is_empty() {
-        return;
-    }
+    let mut action = None;
     let sizes: Vec<u64> = segs.iter().map(|s| s.1).collect();
     let mut x = rect.left();
     for ((offset, _, seg), w) in segs.iter().zip(widths(&sizes, rect.width())) {
@@ -152,8 +157,13 @@ pub fn show(ui: &mut Ui, disk_index: usize, disk: &Disk, selection: &mut Selecti
             FontId::proportional(12.0),
             visuals.text_color(),
         );
-        response.on_hover_text(format!("{title}\n{subtitle}\nStarts at {}", human_size(*offset)));
+        let response = response.on_hover_text(format!("{title}\n{subtitle}\nStarts at {}", human_size(*offset)));
+        response.context_menu(|ui| {
+            *selection = target;
+            action = menu(ui, target);
+        });
     }
+    action
 }
 
 #[cfg(test)]

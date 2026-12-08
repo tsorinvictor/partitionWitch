@@ -1,0 +1,215 @@
+mod exec;
+mod plan;
+mod wipe;
+
+use pw_core::human_size;
+use pw_fs::FsKind;
+use pw_layout::{Style, types::gpt_type_name};
+use uuid::Uuid;
+
+pub use exec::{Progress, execute};
+pub use plan::{apply, available_letters, is_protected, simulate};
+pub use wipe::wipe;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsChoice {
+    Fat,
+    Fat32,
+    ExFat,
+    Ntfs,
+}
+
+impl FsChoice {
+    pub const ALL: [Self; 4] = [Self::Ntfs, Self::Fat32, Self::ExFat, Self::Fat];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fat => "FAT",
+            Self::Fat32 => "FAT32",
+            Self::ExFat => "exFAT",
+            Self::Ntfs => "NTFS",
+        }
+    }
+
+    pub fn kind(self) -> FsKind {
+        match self {
+            Self::Fat => FsKind::Fat16,
+            Self::Fat32 => FsKind::Fat32,
+            Self::ExFat => FsKind::ExFat,
+            Self::Ntfs => FsKind::Ntfs,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormatSpec {
+    pub fs: FsChoice,
+    pub label: String,
+    pub cluster_size: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WipeMethod {
+    Zeros,
+    Ones,
+    Random,
+    /// Zeros, then ones, then random data.
+    ThreePass,
+}
+
+impl WipeMethod {
+    pub const ALL: [Self; 4] = [Self::Zeros, Self::Ones, Self::Random, Self::ThreePass];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Zeros => "Fill with zeros",
+            Self::Ones => "Fill with ones",
+            Self::Random => "Fill with random data",
+            Self::ThreePass => "Three passes (zeros, ones, random)",
+        }
+    }
+}
+
+/// One queued change. Disks are named by their Windows number and partitions by their byte offset on the disk,
+/// which none of these operations change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Initialize {
+        disk: u32,
+        style: Style,
+    },
+    /// `offset` and `size` describe the free region to use.
+    Create {
+        disk: u32,
+        offset: u64,
+        size: u64,
+        logical: bool,
+        format: Option<FormatSpec>,
+        letter: Option<char>,
+    },
+    Delete {
+        disk: u32,
+        offset: u64,
+    },
+    DeleteAll {
+        disk: u32,
+    },
+    Format {
+        disk: u32,
+        offset: u64,
+        spec: FormatSpec,
+    },
+    SetLabel {
+        disk: u32,
+        offset: u64,
+        label: String,
+    },
+    SetLetter {
+        disk: u32,
+        offset: u64,
+        letter: Option<char>,
+    },
+    SetActive {
+        disk: u32,
+        offset: u64,
+        active: bool,
+    },
+    SetHidden {
+        disk: u32,
+        offset: u64,
+        hidden: bool,
+    },
+    SetMbrType {
+        disk: u32,
+        offset: u64,
+        type_id: u8,
+    },
+    SetGptType {
+        disk: u32,
+        offset: u64,
+        type_guid: Uuid,
+    },
+    SetSerial {
+        disk: u32,
+        offset: u64,
+        serial: u32,
+    },
+    ToLogical {
+        disk: u32,
+        offset: u64,
+    },
+    ToPrimary {
+        disk: u32,
+        offset: u64,
+    },
+    WipePartition {
+        disk: u32,
+        offset: u64,
+        method: WipeMethod,
+    },
+    WipeDisk {
+        disk: u32,
+        method: WipeMethod,
+    },
+}
+
+impl Operation {
+    pub fn disk(&self) -> u32 {
+        match *self {
+            Self::Initialize { disk, .. }
+            | Self::Create { disk, .. }
+            | Self::Delete { disk, .. }
+            | Self::DeleteAll { disk }
+            | Self::Format { disk, .. }
+            | Self::SetLabel { disk, .. }
+            | Self::SetLetter { disk, .. }
+            | Self::SetActive { disk, .. }
+            | Self::SetHidden { disk, .. }
+            | Self::SetMbrType { disk, .. }
+            | Self::SetGptType { disk, .. }
+            | Self::SetSerial { disk, .. }
+            | Self::ToLogical { disk, .. }
+            | Self::ToPrimary { disk, .. }
+            | Self::WipePartition { disk, .. }
+            | Self::WipeDisk { disk, .. } => disk,
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        let at = |disk: &u32, offset: &u64| format!("the partition at {} on disk {disk}", human_size(*offset));
+        match self {
+            Self::Initialize { disk, style } => format!("Initialize disk {disk} as {style:?}"),
+            Self::Create { disk, size, logical, format, .. } => format!(
+                "Create a {} {} partition{} on disk {disk}",
+                human_size(*size),
+                if *logical { "logical" } else { "primary" },
+                format.as_ref().map_or(String::new(), |f| format!(" formatted as {}", f.fs.name()))
+            ),
+            Self::Delete { disk, offset } => format!("Delete {}", at(disk, offset)),
+            Self::DeleteAll { disk } => format!("Delete all partitions on disk {disk}"),
+            Self::Format { disk, offset, spec } => format!("Format {} as {}", at(disk, offset), spec.fs.name()),
+            Self::SetLabel { disk, offset, label } => format!("Label {} \"{label}\"", at(disk, offset)),
+            Self::SetLetter { disk, offset, letter: Some(l) } => format!("Give {} the letter {l}:", at(disk, offset)),
+            Self::SetLetter { disk, offset, letter: None } => format!("Remove the letter of {}", at(disk, offset)),
+            Self::SetActive { disk, offset, active } => {
+                format!("Mark {} as {}", at(disk, offset), if *active { "active" } else { "inactive" })
+            }
+            Self::SetHidden { disk, offset, hidden } => {
+                format!("{} {}", if *hidden { "Hide" } else { "Unhide" }, at(disk, offset))
+            }
+            Self::SetMbrType { disk, offset, type_id } => {
+                format!("Set the type of {} to 0x{type_id:02X}", at(disk, offset))
+            }
+            Self::SetGptType { disk, offset, type_guid } => {
+                format!("Set the type of {} to {}", at(disk, offset), gpt_type_name(type_guid))
+            }
+            Self::SetSerial { disk, offset, serial } => {
+                format!("Set the serial number of {} to {:04X}-{:04X}", at(disk, offset), serial >> 16, serial & 0xFFFF)
+            }
+            Self::ToLogical { disk, offset } => format!("Convert {} to logical", at(disk, offset)),
+            Self::ToPrimary { disk, offset } => format!("Convert {} to primary", at(disk, offset)),
+            Self::WipePartition { disk, offset, method } => format!("Wipe {} ({})", at(disk, offset), method.name()),
+            Self::WipeDisk { disk, method } => format!("Wipe disk {disk} ({})", method.name()),
+        }
+    }
+}
