@@ -2,8 +2,8 @@
 
 A free, open-source disk and partition manager for Windows, written in Rust.
 
-> **Status: early, read-only.** This version shows your disks and partitions but never writes to them.
-> Editing operations arrive in later milestones (see [Roadmap](#roadmap)).
+> **Status: early.** Partition Witch can create, delete, format and change partitions. It cannot move or resize
+> them yet (see [Roadmap](#roadmap)). Back up anything you care about before changing a disk.
 
 ## What it does today
 
@@ -14,6 +14,16 @@ A free, open-source disk and partition manager for Windows, written in Rust.
 - Drive health: NVMe health log, or SATA SMART attributes with thresholds.
 - Browses files on a mounted partition, read-only.
 - Space analyzer: finds which folders use the most space.
+
+Changing disks:
+
+- Every change is queued first. The disk map shows the result straight away, and nothing is written until you click **Apply**. Undo and Discard remove queued changes.
+- Initialize a disk as MBR or GPT; create, delete and delete all partitions; primary and logical partitions on MBR disks, with conversion between the two.
+- Format as FAT, FAT32 (any size, including over 32 GB), exFAT or NTFS. FAT and exFAT are written by Partition Witch itself; NTFS uses Windows' formatter for now.
+- Change the label, drive letter, serial number, MBR type ID or GPT type GUID; mark a partition active; hide or unhide it.
+- Wipe a partition or a whole disk with zeros, ones, random data or three passes.
+- Check a file system with Windows' `chkdsk`, and run a surface test that maps unreadable areas.
+- The partition Windows runs from, and the EFI partition it starts from, are protected: only their label can be changed.
 
 ## Building
 
@@ -33,10 +43,10 @@ cargo test --workspace
 
 Unit tests build disk and file system images in memory, so they need no special rights.
 
-Integration tests create temporary VHDX virtual disks with `diskpart`, format them with Windows' own tools, and check that Partition Witch reads them exactly as Windows reports them. They need an elevated terminal:
+Integration tests create temporary VHDX virtual disks with `diskpart`. Some format them with Windows' own tools and check that Partition Witch reads them exactly as Windows reports them. Others run Partition Witch's own operations and check the result with `Get-Partition`, `Get-Volume` and `chkdsk`. They need an elevated terminal:
 
 ```sh
-cargo test -p pw-win -- --ignored
+cargo test -p pw-ops -- --ignored --test-threads=1
 ```
 
 They only ever touch the virtual disks they create, never a real disk.
@@ -47,14 +57,15 @@ They only ever touch the virtual disks they create, never a real disk.
 |---|---|
 | `crates/pw-core` | Block-device abstraction and shared helpers |
 | `crates/pw-layout` | MBR, EBR and GPT parsing and writing |
-| `crates/pw-fs` | File system detection and space accounting |
-| `crates/pw-win` | Windows backend: disks, volumes, drive health |
+| `crates/pw-fs` | File system detection, space accounting, FAT and exFAT formatting |
+| `crates/pw-win` | Windows backend: disks, volumes, locking, drive letters, drive health |
+| `crates/pw-ops` | The operation queue: planning, checking and running changes |
 | `app/partition-witch` | The egui desktop application |
 
 ## Roadmap
 
 1. **Read-only manager**: done.
-2. **Basic operations**: create, delete, format, label, drive letter, active/hidden flags, type ID, wipe, check file system, surface test. Every change is queued and only applied when you press Apply.
+2. **Basic operations**: done. Create, delete, format, label, drive letter, active/hidden flags, type ID, wipe, check file system, surface test. Every change is queued and only applied when you press Apply.
 3. **Layout conversions**: MBR↔GPT without data loss, rebuild MBR, align partitions, dynamic→basic.
 4. **Move and resize**: extend, shrink, move, split and merge partitions, with a journal so an interrupted move can resume.
 5. **Copy and convert**: copy partition or disk, migrate the OS to a new drive, FAT↔NTFS, change cluster size.
@@ -73,4 +84,8 @@ Contributions must follow the same rules.
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+Partition Witch is free software: you can redistribute it and/or modify it under the terms of the
+[GNU General Public License, version 3](LICENSE), as published by the Free Software Foundation.
+
+It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the license for details.

@@ -7,7 +7,8 @@ pub const GPT_WINDOWS_RECOVERY: Uuid = uuid!("DE94BBA4-06D1-4D40-A16A-BFD50179D6
 pub const GPT_LDM_METADATA: Uuid = uuid!("5808C8AA-7E8F-42E0-85D2-E1E90434CFB3");
 pub const GPT_LDM_DATA: Uuid = uuid!("AF9B60A0-1431-4F62-BC68-3311714A69AD");
 
-const GPT_NAMES: &[(Uuid, &str)] = &[
+/// Well-known GPT partition types and their names.
+pub const GPT_TYPES: &[(Uuid, &str)] = &[
     (GPT_EFI_SYSTEM, "EFI System"),
     (GPT_MS_RESERVED, "Microsoft Reserved"),
     (GPT_BASIC_DATA, "Basic Data"),
@@ -27,7 +28,7 @@ const GPT_NAMES: &[(Uuid, &str)] = &[
 ];
 
 pub fn gpt_type_name(guid: &Uuid) -> &'static str {
-    GPT_NAMES.iter().find(|(g, _)| g == guid).map_or("Unknown", |(_, name)| name)
+    GPT_TYPES.iter().find(|(g, _)| g == guid).map_or("Unknown", |(_, name)| name)
 }
 
 pub fn gpt_attribute_names(attributes: u64) -> Vec<&'static str> {

@@ -2362,7 +2362,9 @@ dependencies = [
  "pw-core",
  "pw-fs",
  "pw-layout",
+ "pw-ops",
  "pw-win",
+ "uuid",
 ]
 
 [[package]]
@@ -2612,6 +2614,17 @@ dependencies = [
  "crc32fast",
  "pw-core",
  "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "pw-ops"
+version = "0.1.0"
+dependencies = [
+ "pw-core",
+ "pw-fs",
+ "pw-layout",
+ "pw-win",
  "uuid",
 ]
 
@@ -3393,6 +3406,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom",
  "js-sys",
  "serde_core",
  "wasm-bindgen",

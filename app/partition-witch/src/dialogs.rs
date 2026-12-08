@@ -1,0 +1,272 @@
+use eframe::egui::{self, ComboBox, Context, DragValue, Id, Modal, RichText, Ui};
+use pw_core::{MIB, human_size};
+use pw_layout::{
+    Table,
+    types::{GPT_TYPES, gpt_type_name, mbr_type_name},
+};
+use pw_ops::{FormatSpec, FsChoice, Operation, WipeMethod};
+use pw_win::Disk;
+use uuid::Uuid;
+
+const CLUSTER_SIZES: [u32; 10] = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
+
+#[derive(Clone)]
+pub struct CreateForm {
+    disk: u32,
+    start: u64,
+    free_mib: u64,
+    mbr: bool,
+    before_mib: u64,
+    size_mib: u64,
+    logical: bool,
+    format: bool,
+    spec: FormatSpec,
+    letter: Option<char>,
+}
+
+#[derive(Clone)]
+pub enum Dialog {
+    Create(CreateForm),
+    Format { disk: u32, offset: u64, spec: FormatSpec },
+    Label { disk: u32, offset: u64, label: String },
+    Letter { disk: u32, offset: u64, letter: Option<char>, current: Option<char> },
+    MbrType { disk: u32, offset: u64, text: String },
+    GptType { disk: u32, offset: u64, text: String },
+    Serial { disk: u32, offset: u64, text: String },
+    Wipe { disk: u32, offset: Option<u64>, method: WipeMethod },
+}
+
+pub enum Outcome {
+    Open,
+    Cancel,
+    Queue(Operation),
+}
+
+fn blank_spec() -> FormatSpec {
+    FormatSpec { fs: FsChoice::Ntfs, label: String::new(), cluster_size: None }
+}
+
+impl Dialog {
+    /// A form for the free region `[offset, offset + size)`, trimmed to whole MiB so partitions stay aligned.
+    pub fn create(disk: &Disk, offset: u64, size: u64, letters: &[char]) -> Self {
+        let start = offset.next_multiple_of(MIB);
+        let end = (offset + size) / MIB * MIB;
+        let free_mib = end.saturating_sub(start) / MIB;
+        let extended = match &disk.table {
+            Ok(Table::Mbr(m)) => m.extended().map(|e| {
+                let ss = disk.info.sector_size as u64;
+                (e.first_lba * ss, (e.first_lba + e.sectors) * ss)
+            }),
+            _ => None,
+        };
+        Self::Create(CreateForm {
+            disk: disk.info.index,
+            start,
+            free_mib,
+            mbr: matches!(disk.table, Ok(Table::Mbr(_))),
+            before_mib: 0,
+            size_mib: free_mib,
+            logical: extended.is_some_and(|(s, e)| start >= s && end <= e),
+            format: true,
+            spec: blank_spec(),
+            letter: letters.first().copied(),
+        })
+    }
+
+    pub fn format(disk: u32, offset: u64) -> Self {
+        Self::Format { disk, offset, spec: blank_spec() }
+    }
+
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Create(_) => "Create partition",
+            Self::Format { .. } => "Format partition",
+            Self::Label { .. } => "Change label",
+            Self::Letter { .. } => "Change drive letter",
+            Self::MbrType { .. } | Self::GptType { .. } => "Change partition type",
+            Self::Serial { .. } => "Change serial number",
+            Self::Wipe { offset: Some(_), .. } => "Wipe partition",
+            Self::Wipe { offset: None, .. } => "Wipe disk",
+        }
+    }
+
+    /// Shows the dialog. `letters` are the drive letters still free.
+    pub fn show(&mut self, ctx: &Context, letters: &[char]) -> Outcome {
+        let mut outcome = Outcome::Open;
+        let response = Modal::new(Id::unique("dialog")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading(self.title());
+            ui.add_space(6.0);
+            let op = self.body(ui, letters);
+            ui.add_space(6.0);
+            if let Err(e) = &op {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(op.is_ok(), egui::Button::new("Add to pending changes")).clicked() {
+                    outcome = Outcome::Queue(op.clone().unwrap());
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Outcome::Cancel;
+                }
+            });
+        });
+        if response.should_close() && matches!(outcome, Outcome::Open) {
+            outcome = Outcome::Cancel;
+        }
+        outcome
+    }
+
+    fn body(&mut self, ui: &mut Ui, letters: &[char]) -> Result<Operation, String> {
+        match self {
+            Self::Create(f) => create_body(ui, f, letters),
+            Self::Format { disk, offset, spec } => {
+                ui.colored_label(ui.visuals().warn_fg_color, "Formatting erases everything on the partition.");
+                spec_editor(ui, spec);
+                Ok(Operation::Format { disk: *disk, offset: *offset, spec: spec.clone() })
+            }
+            Self::Label { disk, offset, label } => {
+                ui.horizontal(|ui| {
+                    ui.label("New label:");
+                    ui.text_edit_singleline(label);
+                });
+                Ok(Operation::SetLabel { disk: *disk, offset: *offset, label: label.clone() })
+            }
+            Self::Letter { disk, offset, letter, current } => {
+                let mut choices: Vec<char> = current.iter().chain(letters).copied().collect();
+                choices.sort_unstable();
+                letter_combo(ui, letter, &choices);
+                Ok(Operation::SetLetter { disk: *disk, offset: *offset, letter: *letter })
+            }
+            Self::MbrType { disk, offset, text } => {
+                ui.horizontal(|ui| {
+                    ui.label("Type ID (hex):");
+                    ui.text_edit_singleline(text);
+                });
+                let type_id = u8::from_str_radix(text.trim().trim_start_matches("0x"), 16)
+                    .map_err(|_| "Enter a hexadecimal number from 01 to FF.".to_string())?;
+                ui.weak(mbr_type_name(type_id));
+                Ok(Operation::SetMbrType { disk: *disk, offset: *offset, type_id })
+            }
+            Self::GptType { disk, offset, text } => {
+                ComboBox::from_id_salt("gpt-type").width(380.0).selected_text("Choose a known type").show_ui(
+                    ui,
+                    |ui| {
+                        for (guid, name) in GPT_TYPES {
+                            if ui.selectable_label(false, *name).clicked() {
+                                *text = guid.to_string().to_uppercase();
+                            }
+                        }
+                    },
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Type GUID:");
+                    ui.add(egui::TextEdit::singleline(text).desired_width(300.0));
+                });
+                let type_guid = Uuid::parse_str(text.trim()).map_err(|_| "Enter a GUID.".to_string())?;
+                ui.weak(gpt_type_name(&type_guid));
+                Ok(Operation::SetGptType { disk: *disk, offset: *offset, type_guid })
+            }
+            Self::Serial { disk, offset, text } => {
+                ui.horizontal(|ui| {
+                    ui.label("Serial number (XXXX-XXXX):");
+                    ui.text_edit_singleline(text);
+                });
+                let digits: String = text.chars().filter(|c| *c != '-').collect();
+                let serial = u32::from_str_radix(digits.trim(), 16)
+                    .map_err(|_| "Enter eight hexadecimal digits, such as 1A2B-3C4D.".to_string())?;
+                Ok(Operation::SetSerial { disk: *disk, offset: *offset, serial })
+            }
+            Self::Wipe { disk, offset, method } => {
+                let what = if offset.is_some() { "partition" } else { "disk, including its partition table" };
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("Wiping overwrites the whole {what}. The data cannot be recovered afterwards."),
+                );
+                for m in WipeMethod::ALL {
+                    ui.radio_value(method, m, m.name());
+                }
+                Ok(match offset {
+                    Some(offset) => Operation::WipePartition { disk: *disk, offset: *offset, method: *method },
+                    None => Operation::WipeDisk { disk: *disk, method: *method },
+                })
+            }
+        }
+    }
+}
+
+fn create_body(ui: &mut Ui, f: &mut CreateForm, letters: &[char]) -> Result<Operation, String> {
+    if f.free_mib == 0 {
+        return Err("This free space is smaller than 1 MB.".into());
+    }
+    ui.label(format!("Free space: {}", human_size(f.free_mib * MIB)));
+    f.before_mib = f.before_mib.min(f.free_mib - 1);
+    f.size_mib = f.size_mib.clamp(1, f.free_mib - f.before_mib);
+    egui::Grid::new("create").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("Size:");
+        ui.add(DragValue::new(&mut f.size_mib).range(1..=f.free_mib - f.before_mib).suffix(" MB"));
+        ui.end_row();
+        ui.label("Space before:");
+        ui.add(DragValue::new(&mut f.before_mib).range(0..=f.free_mib - 1).suffix(" MB"));
+        ui.end_row();
+        if f.mbr {
+            ui.label("Create as:");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut f.logical, false, "Primary");
+                ui.radio_value(&mut f.logical, true, "Logical");
+            });
+            ui.end_row();
+        }
+        ui.label("Drive letter:");
+        letter_combo(ui, &mut f.letter, letters);
+        ui.end_row();
+    });
+    if f.logical {
+        ui.weak("The first 1 MB holds the logical partition's table entry.");
+    }
+    ui.checkbox(&mut f.format, "Format the new partition");
+    ui.add_enabled_ui(f.format, |ui| spec_editor(ui, &mut f.spec));
+    Ok(Operation::Create {
+        disk: f.disk,
+        offset: f.start + f.before_mib * MIB,
+        size: f.size_mib * MIB,
+        logical: f.logical,
+        format: f.format.then(|| f.spec.clone()),
+        letter: f.letter,
+    })
+}
+
+fn spec_editor(ui: &mut Ui, spec: &mut FormatSpec) {
+    egui::Grid::new("format").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("File system:");
+        ComboBox::from_id_salt("fs").selected_text(spec.fs.name()).show_ui(ui, |ui| {
+            for fs in FsChoice::ALL {
+                ui.selectable_value(&mut spec.fs, fs, fs.name());
+            }
+        });
+        ui.end_row();
+        ui.label("Label:");
+        ui.text_edit_singleline(&mut spec.label);
+        ui.end_row();
+        ui.label("Cluster size:");
+        let current = spec.cluster_size.map_or("Default".to_string(), |c| human_size(c as u64));
+        ComboBox::from_id_salt("cluster").selected_text(current).show_ui(ui, |ui| {
+            ui.selectable_value(&mut spec.cluster_size, None, "Default");
+            for c in CLUSTER_SIZES {
+                ui.selectable_value(&mut spec.cluster_size, Some(c), human_size(c as u64));
+            }
+        });
+        ui.end_row();
+    });
+}
+
+fn letter_combo(ui: &mut Ui, letter: &mut Option<char>, choices: &[char]) {
+    let text = letter.map_or("None".to_string(), |l| format!("{l}:"));
+    ComboBox::from_id_salt("letter").selected_text(text).show_ui(ui, |ui| {
+        ui.selectable_value(letter, None, "None");
+        for &c in choices {
+            ui.selectable_value(letter, Some(c), RichText::new(format!("{c}:")));
+        }
+    });
+}

@@ -166,7 +166,7 @@ pub fn disk_indices() -> Vec<u32> {
     (0..MAX_DISKS).filter(|&i| open(&drive_path(i), Access::Query).is_ok()).collect()
 }
 
-/// A physical disk opened read-only. Reads may start and end anywhere; they are widened to whole sectors.
+/// A physical disk. Reads and writes may start and end anywhere; they are widened to whole sectors.
 pub struct WinDisk {
     file: File,
     size: u64,
@@ -175,9 +175,42 @@ pub struct WinDisk {
 
 impl WinDisk {
     pub fn open(index: u32) -> io::Result<Self> {
-        let file = open(&drive_path(index), Access::Read)?;
+        Self::open_with(index, Access::Read)
+    }
+
+    /// Windows still refuses writes inside a mounted volume unless that volume is locked first.
+    pub fn open_writable(index: u32) -> io::Result<Self> {
+        Self::open_with(index, Access::ReadWrite)
+    }
+
+    fn open_with(index: u32, access: Access) -> io::Result<Self> {
+        let file = open(&drive_path(index), access)?;
         let (size, sector_size) = geometry(&file)?;
         Ok(Self { file, size, sector_size })
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
+    fn sector_span(&self, offset: u64, len: usize) -> io::Result<(u64, u64)> {
+        let ss = self.sector_size as u64;
+        let end = offset + len as u64;
+        if end > self.size {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "access past end of disk"));
+        }
+        Ok((offset / ss * ss, end.div_ceil(ss) * ss))
+    }
+
+    fn read_sectors(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut done = 0;
+        while done < buf.len() {
+            match self.file.seek_read(&mut buf[done..], start + done as u64)? {
+                0 => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "disk returned no data")),
+                n => done += n,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -191,22 +224,34 @@ impl BlockDevice for WinDisk {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let ss = self.sector_size as u64;
-        let end = offset + buf.len() as u64;
-        if end > self.size {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past end of disk"));
-        }
-        let start = offset / ss * ss;
-        let mut sectors = vec![0u8; (end.div_ceil(ss) * ss - start) as usize];
+        let (start, end) = self.sector_span(offset, buf.len())?;
+        let mut sectors = vec![0u8; (end - start) as usize];
+        self.read_sectors(start, &mut sectors)?;
+        let skip = (offset - start) as usize;
+        buf.copy_from_slice(&sectors[skip..skip + buf.len()]);
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        let (start, end) = self.sector_span(offset, buf.len())?;
+        let aligned = start == offset && end == offset + buf.len() as u64;
+        let mut sectors;
+        let data = if aligned {
+            buf
+        } else {
+            sectors = vec![0u8; (end - start) as usize];
+            self.read_sectors(start, &mut sectors)?;
+            let skip = (offset - start) as usize;
+            sectors[skip..skip + buf.len()].copy_from_slice(buf);
+            &sectors[..]
+        };
         let mut done = 0;
-        while done < sectors.len() {
-            match self.file.seek_read(&mut sectors[done..], start + done as u64)? {
-                0 => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "disk returned no data")),
+        while done < data.len() {
+            match self.file.seek_write(&data[done..], start + done as u64)? {
+                0 => return Err(io::Error::new(io::ErrorKind::WriteZero, "disk accepted no data")),
                 n => done += n,
             }
         }
-        let skip = (offset - start) as usize;
-        buf.copy_from_slice(&sectors[skip..skip + buf.len()]);
         Ok(())
     }
 }

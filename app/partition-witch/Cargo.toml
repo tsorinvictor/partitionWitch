@@ -15,7 +15,9 @@ eframe = "0.38"
 pw-core.workspace = true
 pw-fs.workspace = true
 pw-layout.workspace = true
+pw-ops.workspace = true
 pw-win.workspace = true
+uuid.workspace = true
 
 [build-dependencies]
 embed-manifest = "1.5"
