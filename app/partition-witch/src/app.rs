@@ -154,7 +154,8 @@ impl App {
         egui::Window::new("About Partition Witch").open(&mut self.about_open).resizable(false).show(ctx, |ui| {
             ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
             ui.label("A free, open-source disk and partition manager for Windows.");
-            ui.label("Licensed under MIT OR Apache-2.0.");
+            ui.label("Licensed under the GNU General Public License, version 3.");
+            ui.label("It comes with ABSOLUTELY NO WARRANTY.");
             ui.add_space(6.0);
             ui.label("This version is read-only: it never writes to your disks.");
         });
