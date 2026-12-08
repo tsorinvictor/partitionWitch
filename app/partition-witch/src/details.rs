@@ -1,5 +1,5 @@
 use eframe::egui::{self, ProgressBar, RichText, Ui};
-use pw_core::human_size;
+use pw_core::{MIB, human_size};
 use pw_layout::{
     PartitionEntry, Table,
     types::{gpt_attribute_names, is_hidden},
@@ -77,7 +77,31 @@ fn disk(ui: &mut Ui, disk: &Disk) {
         Ok(Table::Uninitialized) => {}
         Err(e) => r.push(("Error", e.clone())),
     }
+    if let Ok(Table::Mbr(_) | Table::Gpt(_)) = disk.table {
+        r.push(("Disk type", if disk.dynamic.is_some() { "Dynamic" } else { "Basic" }.into()));
+    }
+    match &disk.dynamic {
+        Some(Ok(d)) => {
+            for (v, (fs, _)) in d.ldm.volumes.iter().zip(&d.contents) {
+                let size: u64 = v.extents.iter().map(|e| e.1).sum::<u64>() * info.sector_size as u64;
+                let fs = fs.as_ref().map_or("Unreadable", |f| f.kind.name());
+                r.push((&v.name, format!("{} volume, {} on this disk, {fs}", v.kind.name(), human_size(size))));
+            }
+        }
+        Some(Err(e)) => r.push(("Dynamic disk error", e.clone())),
+        None => {}
+    }
     rows(ui, "disk", &r);
+}
+
+fn alignment(offset: u64) -> String {
+    if offset.is_multiple_of(MIB) {
+        "Aligned to 1 MiB".into()
+    } else if offset.is_multiple_of(4096) {
+        "Aligned to 4 KiB".into()
+    } else {
+        "Not aligned: slower on drives with 4 KiB physical sectors".into()
+    }
 }
 
 fn partition(ui: &mut Ui, p: &Partition) {
@@ -99,6 +123,7 @@ fn partition(ui: &mut Ui, p: &Partition) {
         }
     }
     r.push(("Starts at", bytes(p.offset)));
+    r.push(("Alignment", alignment(p.offset)));
     r.push(("Size", bytes(p.size)));
     r.push(("File system", fs_name(p).into()));
     match &p.fs {

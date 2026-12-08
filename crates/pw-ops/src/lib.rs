@@ -151,6 +151,18 @@ pub enum Operation {
         disk: u32,
         method: WipeMethod,
     },
+    /// Switches between MBR and GPT, leaving every partition where it is.
+    ConvertStyle {
+        disk: u32,
+        style: Style,
+    },
+    /// Turns a dynamic disk whose volumes are all simple into a basic disk with one partition per volume.
+    ToBasic {
+        disk: u32,
+    },
+    RepairGpt {
+        disk: u32,
+    },
 }
 
 impl Operation {
@@ -171,7 +183,10 @@ impl Operation {
             | Self::ToLogical { disk, .. }
             | Self::ToPrimary { disk, .. }
             | Self::WipePartition { disk, .. }
-            | Self::WipeDisk { disk, .. } => disk,
+            | Self::WipeDisk { disk, .. }
+            | Self::ConvertStyle { disk, .. }
+            | Self::ToBasic { disk }
+            | Self::RepairGpt { disk } => disk,
         }
     }
 
@@ -210,6 +225,9 @@ impl Operation {
             Self::ToPrimary { disk, offset } => format!("Convert {} to primary", at(disk, offset)),
             Self::WipePartition { disk, offset, method } => format!("Wipe {} ({})", at(disk, offset), method.name()),
             Self::WipeDisk { disk, method } => format!("Wipe disk {disk} ({})", method.name()),
+            Self::ConvertStyle { disk, style } => format!("Convert disk {disk} to {style:?}"),
+            Self::ToBasic { disk } => format!("Convert disk {disk} to a basic disk"),
+            Self::RepairGpt { disk } => format!("Repair the GPT of disk {disk}"),
         }
     }
 }

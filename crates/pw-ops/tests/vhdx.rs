@@ -3,11 +3,11 @@
 
 use std::{env, fs, path::PathBuf, process::Command, sync::atomic::AtomicBool, thread, time::Duration};
 
-use pw_core::MIB;
+use pw_core::{BlockDevice, MIB};
 use pw_fs::FsKind;
-use pw_layout::Style;
+use pw_layout::{Style, Table};
 use pw_ops::{FormatSpec, FsChoice, Operation, WipeMethod, execute, simulate};
-use pw_win::{Disk, check_volume, disk_info, free_letters, scan_disk, volumes};
+use pw_win::{Disk, WinDisk, check_volume, disk_info, free_letters, scan_disk, volumes};
 
 const DISK_MB: u32 = 512;
 
@@ -53,8 +53,9 @@ impl TestDisk {
 
 impl Drop for TestDisk {
     fn drop(&mut self) {
-        let p = self.path.display();
-        diskpart(&format!("select vdisk file=\"{p}\"\ndetach vdisk noerr\n"));
+        let script = format!("select vdisk file=\"{}\"\ndetach vdisk noerr\n", self.path.display());
+        // A panic here while a failing test unwinds would abort the run and lose the test's own message.
+        std::panic::catch_unwind(|| diskpart(&script)).ok();
         fs::remove_file(&self.path).ok();
     }
 }
@@ -327,4 +328,109 @@ fn mbr_operations() {
     let wiped = run_ops(d, &[Operation::WipeDisk { disk: d, method: WipeMethod::Zeros }]);
     assert!(wiped.partitions.is_empty());
     assert_eq!(powershell(&format!("(Get-Disk -Number {d}).PartitionStyle")).trim(), "RAW");
+}
+
+fn style(index: u32) -> String {
+    powershell(&format!("(Get-Disk -Number {index}).PartitionStyle")).trim().to_string()
+}
+
+const MARKER: &str = "Partition Witch was here";
+
+fn write_marker(letter: char) {
+    powershell(&format!(r"Set-Content -Path '{letter}:\pw-marker.txt' -Value '{MARKER}'"));
+}
+
+fn assert_marker(letter: char) {
+    let text = powershell(&format!(r"Get-Content -Path '{letter}:\pw-marker.txt'"));
+    assert_eq!(text.trim(), MARKER, "the file written before the change");
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn mbr_to_gpt_and_back_keeps_data() {
+    let disk = TestDisk::create(
+        "convert",
+        "convert mbr\n\
+         create partition primary size=100\nformat quick fs=ntfs label=PRIMARY\nremove noerr\n\
+         create partition extended\n\
+         create partition logical size=80\nformat quick fs=fat32 label=LOGICAL1\nremove noerr\n\
+         create partition logical size=80\nformat quick fs=exfat label=LOGICAL2\nremove noerr\n\
+         create partition logical size=80\nformat quick fs=ntfs label=LOGICAL3\nremove noerr\n\
+         create partition logical size=80\nformat quick fs=fat label=LOGICAL4\nremove noerr",
+    );
+    let d = disk.index;
+    let before = scan(d);
+    let fat32 = before.partitions[1].offset;
+    let letter = *free_letters().last().expect("a free drive letter");
+    run_ops(d, &[Operation::SetLetter { disk: d, offset: fat32, letter: Some(letter) }]);
+    write_marker(letter);
+
+    let gpt = run_ops(d, &[Operation::ConvertStyle { disk: d, style: Style::Gpt }]);
+    assert_eq!(style(d), "GPT");
+    assert_marker(letter);
+    let layout = |disk: &Disk| disk.partitions.iter().map(|p| (p.offset, p.size)).collect::<Vec<_>>();
+    assert_eq!(layout(&gpt), layout(&before), "no partition moved");
+
+    let mbr = run_ops(d, &[Operation::ConvertStyle { disk: d, style: Style::Mbr }]);
+    assert_eq!(style(d), "MBR");
+    assert_marker(letter);
+    assert_eq!(layout(&mbr), layout(&before));
+    assert_eq!(windows_partition(d, fat32, "MbrType"), "12", "FAT32 gets its own type back");
+}
+
+fn dynamic_volumes_become_partitions(name: &str, style_command: &str, expected_style: &str) {
+    let letter = *free_letters().last().expect("a free drive letter");
+    let disk = TestDisk::create(
+        name,
+        &format!(
+            "{style_command}\nconvert dynamic\n\
+             create volume simple size=100\nformat quick fs=ntfs label=DYNAMIC1\nassign letter={letter}\n\
+             create volume simple size=100\nformat quick fs=fat32 label=DYNAMIC2\nremove noerr"
+        ),
+    );
+    let d = disk.index;
+    let dynamic = scan(d);
+    let volumes = &dynamic.dynamic.as_ref().expect("a dynamic disk").as_ref().expect("a readable database").ldm.volumes;
+    assert_eq!(volumes.len(), 2, "{volumes:?}");
+    write_marker(letter);
+
+    let basic = run_ops(d, &[Operation::ToBasic { disk: d }]);
+    assert!(basic.dynamic.is_none());
+    assert_eq!(style(d), expected_style);
+    let labels: Vec<_> = basic.partitions.iter().filter_map(|p| p.fs.as_ref().ok()?.label.clone()).collect();
+    assert_eq!(labels, ["DYNAMIC1", "DYNAMIC2"]);
+    assert_marker(letter);
+}
+
+#[test]
+#[ignore = "needs administrator rights and a Windows that can still create dynamic disks"]
+fn dynamic_mbr_disk_becomes_basic() {
+    dynamic_volumes_become_partitions("dynamic-mbr", "convert mbr", "MBR");
+}
+
+#[test]
+#[ignore = "needs administrator rights and a Windows that can still create dynamic disks"]
+fn dynamic_gpt_disk_becomes_basic() {
+    dynamic_volumes_become_partitions("dynamic-gpt", "convert gpt", "GPT");
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn damaged_gpt_is_repaired() {
+    let disk = TestDisk::create(
+        "repair",
+        "convert gpt\ncreate partition primary size=100\nformat quick fs=ntfs label=REPAIR\nremove noerr",
+    );
+    let d = disk.index;
+    let last_sector = scan(d).geometry().total_sectors - 1;
+    for lba in [1, last_sector] {
+        let raw = WinDisk::open_writable(d).unwrap();
+        raw.write_at(lba * 512, &[0; 512]).unwrap();
+        let Ok(Table::Gpt(gpt)) = scan(d).table else { panic!("the other copy should still be read") };
+        assert!(!(gpt.primary_ok && gpt.backup_ok), "header at sector {lba} should read as damaged");
+
+        let repaired = run_ops(d, &[Operation::RepairGpt { disk: d }]);
+        let Ok(Table::Gpt(gpt)) = &repaired.table else { panic!("expected GPT") };
+        assert!(gpt.primary_ok && gpt.backup_ok, "after repairing sector {lba}");
+    }
 }

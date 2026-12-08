@@ -1,5 +1,6 @@
 mod edit;
 mod gpt;
+mod ldm;
 mod mbr;
 pub mod types;
 
@@ -7,6 +8,7 @@ use pw_core::BlockDevice;
 
 pub use edit::{Geometry, NewPartition, Style};
 pub use gpt::{Gpt, GptPartition};
+pub use ldm::{Ldm, LdmKind, LdmVolume, read_ldm};
 pub use mbr::{Mbr, MbrPartition};
 
 #[derive(Debug, thiserror::Error)]

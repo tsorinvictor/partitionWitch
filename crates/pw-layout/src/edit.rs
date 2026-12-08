@@ -2,14 +2,16 @@ use pw_core::MIB;
 use uuid::Uuid;
 
 use crate::{
-    Error, Gpt, GptPartition, Mbr, MbrPartition, Table,
-    types::{is_extended, mbr_type_name},
+    Error, Gpt, GptPartition, Ldm, LdmKind, Mbr, MbrPartition, Table,
+    types::{
+        GPT_BASIC_DATA, GPT_HIDDEN, GPT_LDM_DATA, GPT_LDM_METADATA, GPT_MS_RESERVED, gpt_type_for_mbr, gpt_type_name,
+        is_extended, mbr_type_for_gpt, mbr_type_name,
+    },
 };
 
 const MBR_MAX_SECTORS: u64 = 1 << 32;
 const GPT_ENTRIES: u32 = 128;
 const GPT_ENTRY_SIZE: u32 = 128;
-const GPT_HIDDEN: u64 = 1 << 62;
 const MBR_EXTENDED_LBA: u8 = 0x0F;
 const HIDDEN_PAIRS: [(u8, u8); 7] =
     [(0x01, 0x11), (0x04, 0x14), (0x06, 0x16), (0x07, 0x17), (0x0B, 0x1B), (0x0C, 0x1C), (0x0E, 0x1E)];
@@ -88,6 +90,46 @@ fn primary_slots_used(mbr: &Mbr) -> usize {
 
 fn random_u32() -> u32 {
     Uuid::new_v4().as_u128() as u32 | 1
+}
+
+fn primary(type_id: u8, first_lba: u64, sectors: u64) -> MbrPartition {
+    MbrPartition { bootable: false, type_id, first_lba, sectors, ebr_lba: None }
+}
+
+/// Puts `parts` into `mbr` where they already are on disk. Up to four become primary partitions; beyond that, the
+/// last ones become logical partitions, as few as possible, inside one extended partition. A logical partition needs the
+/// sector just before it free, for its EBR.
+fn place_in_mbr(mut mbr: Mbr, mut parts: Vec<MbrPartition>, geo: Geometry) -> Result<Mbr, Error> {
+    parts.sort_by_key(|p| p.first_lba);
+    let limit = geo.total_sectors.min(MBR_MAX_SECTORS);
+    if let Some(p) = parts.iter().find(|p| p.first_lba + p.sectors > limit) {
+        return Err(invalid(format!(
+            "The partition at sector {} ends beyond the last sector MBR can address. Keep this disk GPT.",
+            p.first_lba
+        )));
+    }
+    let n = parts.len();
+    if n <= 4 {
+        mbr.partitions = parts;
+        return Ok(mbr);
+    }
+    let ebr_fits = |k: usize| {
+        parts[k].first_lba >= 2 && (k == 0 || parts[k - 1].first_lba + parts[k - 1].sectors < parts[k].first_lba)
+    };
+    let (first, end) = (0..=3).rev().map(|i| (i, i + n - 3)).find(|&(i, j)| (i..j).all(ebr_fits)).ok_or(invalid(
+        "MBR holds at most four primary partitions, so the others must become logical partitions. Each logical \
+         partition needs a free sector before it, and these partitions are packed too tightly.",
+    ))?;
+    let last = &parts[end - 1];
+    let extended_start = parts[first].first_lba - 1;
+    let extended = primary(MBR_EXTENDED_LBA, extended_start, last.first_lba + last.sectors - extended_start);
+    for p in &mut parts[first..end] {
+        p.ebr_lba = Some(p.first_lba - 1);
+    }
+    parts.insert(first, extended);
+    mbr.partitions = parts;
+    normalize(&mut mbr);
+    Ok(mbr)
 }
 
 impl Table {
@@ -385,6 +427,139 @@ impl Table {
         Ok(())
     }
 
+    /// The same partitions under the other partition style, each left exactly where it is, so no data moves.
+    /// Microsoft Reserved partitions hold no files and MBR has no type for them, so an MBR leaves them out.
+    pub fn convert(&self, style: Style, geo: Geometry) -> Result<Self, Error> {
+        match (self, style) {
+            (Self::Mbr(mbr), Style::Gpt) => {
+                let Self::Gpt(mut gpt) = Self::new(Style::Gpt, geo)? else { unreachable!() };
+                let mut parts: Vec<_> = mbr.partitions.iter().filter(|p| !is_extended(p.type_id)).collect();
+                parts.sort_by_key(|p| p.first_lba);
+                if parts.len() > gpt.entry_count as usize {
+                    return Err(invalid(format!("GPT holds at most {} partitions.", gpt.entry_count)));
+                }
+                for (slot, p) in parts.into_iter().enumerate() {
+                    let (type_guid, attributes) = gpt_type_for_mbr(p.type_id).ok_or_else(|| {
+                        invalid(match p.type_id {
+                            0x42 => "Convert the dynamic disk to a basic disk first.".into(),
+                            t => format!(
+                                "GPT has no partition type for MBR type 0x{t:02X} (partition at sector {}).",
+                                p.first_lba
+                            ),
+                        })
+                    })?;
+                    let last_lba = p.first_lba + p.sectors - 1;
+                    if p.first_lba < gpt.first_usable {
+                        return Err(invalid(format!(
+                            "The partition at sector {} starts inside the first {} sectors, which GPT needs for its table.",
+                            p.first_lba, gpt.first_usable
+                        )));
+                    }
+                    if last_lba > gpt.last_usable {
+                        return Err(invalid(format!(
+                            "The partition at sector {} reaches into the last {} sectors of the disk, which GPT needs \
+                             for its backup table.",
+                            p.first_lba,
+                            geo.total_sectors - 1 - gpt.last_usable
+                        )));
+                    }
+                    gpt.partitions.push(GptPartition {
+                        slot: slot as u32,
+                        type_guid,
+                        unique_guid: Uuid::new_v4(),
+                        first_lba: p.first_lba,
+                        last_lba,
+                        attributes,
+                        name: gpt_type_name(&type_guid).into(),
+                    });
+                }
+                Ok(Self::Gpt(gpt))
+            }
+            (Self::Gpt(gpt), Style::Mbr) => {
+                let mut parts = Vec::new();
+                for p in gpt.partitions.iter().filter(|p| p.type_guid != GPT_MS_RESERVED) {
+                    let type_id = mbr_type_for_gpt(&p.type_guid, p.attributes).ok_or_else(|| {
+                        invalid(if [GPT_LDM_METADATA, GPT_LDM_DATA].contains(&p.type_guid) {
+                            "Convert the dynamic disk to a basic disk first.".into()
+                        } else {
+                            format!(
+                                "MBR has no partition type for the {} partition at sector {}.",
+                                gpt_type_name(&p.type_guid),
+                                p.first_lba
+                            )
+                        })
+                    })?;
+                    parts.push(primary(type_id, p.first_lba, p.sectors()));
+                }
+                Ok(Self::Mbr(place_in_mbr(Mbr::new(random_u32()), parts, geo)?))
+            }
+            (Self::Uninitialized, _) => Err(invalid("Initialize the disk first.")),
+            _ => Err(invalid(format!("The disk already uses {style:?}."))),
+        }
+    }
+
+    /// The basic table that replaces a dynamic disk's: one partition for each of its volumes, where the volume is.
+    /// Only works when every volume is simple and the disk is alone in its disk group.
+    pub fn to_basic(&self, ldm: &Ldm, geo: Geometry) -> Result<Self, Error> {
+        if ldm.disks > 1 {
+            return Err(invalid(format!(
+                "This disk shares its dynamic disk group with {} other disk(s), so it cannot become basic on its own.",
+                ldm.disks - 1
+            )));
+        }
+        let mut extents = Vec::new();
+        for v in &ldm.volumes {
+            match (v.kind, v.extents.as_slice()) {
+                (LdmKind::Simple, [extent]) => extents.push(*extent),
+                _ => {
+                    return Err(invalid(format!(
+                        "{} is a {} volume. Only a dynamic disk whose volumes are all simple can become basic.",
+                        v.name,
+                        v.kind.name()
+                    )));
+                }
+            }
+        }
+        match self {
+            Self::Mbr(mbr) => {
+                let parts = extents.into_iter().map(|(first_lba, sectors)| primary(0x07, first_lba, sectors)).collect();
+                let empty = Mbr { partitions: Vec::new(), ..mbr.clone() };
+                Ok(Self::Mbr(place_in_mbr(empty, parts, geo)?))
+            }
+            Self::Gpt(gpt) => {
+                let mut gpt = gpt.clone();
+                gpt.partitions.retain(|p| ![GPT_LDM_METADATA, GPT_LDM_DATA].contains(&p.type_guid));
+                let mut table = Self::Gpt(gpt);
+                for (first_lba, sectors) in extents {
+                    let new = NewPartition {
+                        first_lba,
+                        sectors,
+                        logical: false,
+                        mbr_type: 0x07,
+                        gpt_type: GPT_BASIC_DATA,
+                        name: "Basic data partition".into(),
+                    };
+                    table.add(new, geo)?;
+                }
+                Ok(table)
+            }
+            Self::Uninitialized => Err(invalid("The disk has no partition table.")),
+        }
+    }
+
+    /// Rewrites both copies of a GPT from the one that is intact.
+    pub fn repair_gpt(&self, geo: Geometry) -> Result<Self, Error> {
+        let Self::Gpt(gpt) = self else { return Err(invalid("This only applies to GPT disks.")) };
+        if gpt.primary_ok && gpt.backup_ok {
+            return Err(invalid("Both copies of the GPT are intact."));
+        }
+        let entry_sectors = (gpt.entry_count as u64 * gpt.entry_size as u64).div_ceil(geo.sector_size as u64);
+        if gpt.first_usable < 2 + entry_sectors || gpt.last_usable + 2 + entry_sectors > geo.total_sectors {
+            return Err(invalid("The GPT describes a disk of a different size, so it cannot be rewritten here."));
+        }
+        Ok(Self::Gpt(Gpt { primary_ok: true, backup_ok: true, ..gpt.clone() }))
+    }
+
     /// The sectors to write for this table, as `(lba, bytes)` pairs.
     pub fn to_sectors(&self, geo: Geometry) -> Vec<(u64, Vec<u8>)> {
         match self {
@@ -400,7 +575,10 @@ mod tests {
     use pw_core::{BlockDevice, MemDisk};
 
     use super::*;
-    use crate::{PartitionEntry, read_table, types::GPT_BASIC_DATA};
+    use crate::{
+        LdmVolume, PartitionEntry, read_table,
+        types::{GPT_EFI_SYSTEM, GPT_WINDOWS_RECOVERY},
+    };
 
     const GEO: Geometry = Geometry { sector_size: 512, total_sectors: 200 * 2048 };
 
@@ -563,5 +741,164 @@ mod tests {
         let Table::Gpt(g) = write_and_read(&t) else { panic!() };
         let slots: Vec<_> = g.partitions.iter().map(|p| (p.slot, p.first_lba)).collect();
         assert_eq!(slots, vec![(0, 30 * 2048), (1, 11 * 2048)]);
+    }
+
+    fn layout(table: &Table) -> Vec<(u64, u64, bool)> {
+        let Table::Mbr(m) = table else { panic!("expected MBR") };
+        let mut parts: Vec<_> = m
+            .partitions
+            .iter()
+            .filter(|p| !is_extended(p.type_id))
+            .map(|p| (p.first_lba, p.sectors, p.is_logical()))
+            .collect();
+        parts.sort_unstable();
+        parts
+    }
+
+    fn gpt_parts(table: &Table) -> Vec<(u64, u64, Uuid, u64)> {
+        let Table::Gpt(g) = table else { panic!("expected GPT") };
+        g.partitions.iter().map(|p| (p.first_lba, p.sectors(), p.type_guid, p.attributes)).collect()
+    }
+
+    #[test]
+    fn mbr_becomes_gpt_in_place() {
+        let mut t = mbr();
+        t.add(new(1, 10, false), GEO).unwrap();
+        t.add(new(11, 10, false), GEO).unwrap();
+        t.add(new(30, 20, true), GEO).unwrap();
+        t.add(new(50, 20, true), GEO).unwrap();
+        t.set_mbr_type(11 * 2048, 0x27).unwrap();
+        t.set_mbr_type(31 * 2048, 0x0C).unwrap();
+        t.set_hidden(31 * 2048, true).unwrap();
+        t.set_active(2048, true).unwrap();
+
+        let gpt = t.convert(Style::Gpt, GEO).unwrap();
+        assert_eq!(
+            gpt_parts(&gpt),
+            vec![
+                (2048, 10 * 2048, GPT_BASIC_DATA, 0),
+                (11 * 2048, 10 * 2048, GPT_WINDOWS_RECOVERY, 1 << 63 | 1),
+                (31 * 2048, 19 * 2048, GPT_BASIC_DATA, GPT_HIDDEN),
+                (51 * 2048, 19 * 2048, GPT_BASIC_DATA, 0),
+            ]
+        );
+        assert_eq!(write_and_read(&gpt), gpt);
+        assert!(gpt.convert(Style::Gpt, GEO).is_err(), "already GPT");
+    }
+
+    #[test]
+    fn mbr_to_gpt_needs_room_for_both_tables() {
+        let mut t = mbr();
+        t.add(NewPartition { first_lba: 32, ..new(0, 10, false) }, GEO).unwrap();
+        assert!(t.convert(Style::Gpt, GEO).is_err(), "starts inside the primary GPT");
+
+        let mut t = mbr();
+        t.add(NewPartition { first_lba: 2048, sectors: GEO.total_sectors - 2048 - 20, ..new(0, 0, false) }, GEO)
+            .unwrap();
+        assert!(t.convert(Style::Gpt, GEO).is_err(), "ends inside the backup GPT");
+
+        for type_id in [0x42, 0xA5] {
+            let mut t = mbr();
+            t.add(new(1, 10, false), GEO).unwrap();
+            t.set_mbr_type(2048, type_id).unwrap();
+            assert!(t.convert(Style::Gpt, GEO).is_err(), "type 0x{type_id:02X}");
+        }
+    }
+
+    #[test]
+    fn gpt_becomes_mbr_in_place() {
+        let mut t = Table::new(Style::Gpt, GEO).unwrap();
+        t.add(NewPartition { gpt_type: GPT_EFI_SYSTEM, ..new(1, 10, false) }, GEO).unwrap();
+        t.add(NewPartition { gpt_type: GPT_MS_RESERVED, ..new(11, 16, false) }, GEO).unwrap();
+        t.add(new(27, 10, false), GEO).unwrap();
+        t.set_hidden(27 * 2048, true).unwrap();
+
+        let mbr = t.convert(Style::Mbr, GEO).unwrap();
+        let Table::Mbr(m) = &mbr else { panic!() };
+        let types: Vec<_> = m.partitions.iter().map(|p| (p.first_lba, p.type_id)).collect();
+        assert_eq!(types, vec![(2048, 0xEF), (27 * 2048, 0x17)], "the reserved partition is left out");
+        assert_eq!(write_and_read(&mbr), mbr);
+
+        t.add(NewPartition { gpt_type: GPT_LDM_DATA, ..new(40, 10, false) }, GEO).unwrap();
+        assert!(t.convert(Style::Mbr, GEO).is_err(), "dynamic");
+    }
+
+    #[test]
+    fn more_than_four_partitions_become_logical_where_there_is_room() {
+        let mut t = Table::new(Style::Gpt, GEO).unwrap();
+        for (start, size) in [(1, 10), (11, 10), (21, 10), (32, 10), (43, 10), (54, 10)] {
+            t.add(new(start, size, false), GEO).unwrap();
+        }
+        let mbr = t.convert(Style::Mbr, GEO).unwrap();
+        let logical = |mib: u64| (mib * 2048, 10 * 2048, true);
+        let primary = |mib: u64| (mib * 2048, 10 * 2048, false);
+        assert_eq!(layout(&mbr), vec![primary(1), primary(11), primary(21), logical(32), logical(43), logical(54)]);
+        let read = write_and_read(&mbr);
+        assert_eq!(layout(&read), layout(&mbr));
+        let Table::Mbr(m) = &read else { panic!() };
+        assert_eq!(m.extended().map(|e| (e.first_lba, e.sectors)), Some((32 * 2048 - 1, 32 * 2048 + 1)));
+
+        let mut packed = Table::new(Style::Gpt, GEO).unwrap();
+        for i in 0..5 {
+            packed.add(new(1 + i * 10, 10, false), GEO).unwrap();
+        }
+        assert!(packed.convert(Style::Mbr, GEO).is_err(), "no free sector before any partition");
+    }
+
+    #[test]
+    fn mbr_cannot_reach_past_its_last_sector() {
+        let geo = Geometry { sector_size: 512, total_sectors: (1 << 32) + 4096 };
+        let mut t = Table::new(Style::Gpt, geo).unwrap();
+        t.add(NewPartition { first_lba: (1 << 32) - 2048, sectors: 4096, ..new(0, 0, false) }, geo).unwrap();
+        assert!(t.convert(Style::Mbr, geo).is_err());
+    }
+
+    fn ldm(disks: usize, volumes: Vec<LdmVolume>) -> Ldm {
+        Ldm { disks, volumes, metadata: Vec::new() }
+    }
+
+    fn volume(kind: LdmKind, extents: &[(u64, u64)]) -> LdmVolume {
+        LdmVolume { name: "Volume".into(), kind, extents: extents.to_vec() }
+    }
+
+    #[test]
+    fn simple_dynamic_volumes_become_partitions() {
+        let mut container = mbr();
+        container.add(new(1, 190, false), GEO).unwrap();
+        container.set_mbr_type(2048, 0x42).unwrap();
+        let volumes = vec![volume(LdmKind::Simple, &[(2048, 20480)]), volume(LdmKind::Simple, &[(30 * 2048, 2048)])];
+
+        let basic = container.to_basic(&ldm(1, volumes.clone()), GEO).unwrap();
+        assert_eq!(layout(&basic), vec![(2048, 20480, false), (30 * 2048, 2048, false)]);
+        let (Table::Mbr(before), Table::Mbr(after)) = (&container, &basic) else { panic!() };
+        assert_eq!(after.disk_signature, before.disk_signature);
+
+        assert!(container.to_basic(&ldm(2, volumes.clone()), GEO).is_err(), "shared disk group");
+        let spanned = vec![volume(LdmKind::Spanned, &[(2048, 2048), (8192, 2048)])];
+        assert!(container.to_basic(&ldm(1, spanned), GEO).is_err());
+        let mirror = vec![volume(LdmKind::Mirrored, &[(2048, 2048)])];
+        assert!(container.to_basic(&ldm(1, mirror), GEO).is_err());
+    }
+
+    #[test]
+    fn dynamic_gpt_keeps_its_other_partitions() {
+        let mut t = Table::new(Style::Gpt, GEO).unwrap();
+        t.add(NewPartition { gpt_type: GPT_MS_RESERVED, ..new(1, 16, false) }, GEO).unwrap();
+        t.add(NewPartition { gpt_type: GPT_LDM_DATA, ..new(17, 170, false) }, GEO).unwrap();
+        t.add(NewPartition { gpt_type: GPT_LDM_METADATA, ..new(190, 1, false) }, GEO).unwrap();
+        let basic = t.to_basic(&ldm(1, vec![volume(LdmKind::Simple, &[(17 * 2048, 50 * 2048)])]), GEO).unwrap();
+        let parts: Vec<_> = gpt_parts(&basic).into_iter().map(|(lba, _, guid, _)| (lba, guid)).collect();
+        assert_eq!(parts, vec![(2048, GPT_MS_RESERVED), (17 * 2048, GPT_BASIC_DATA)]);
+    }
+
+    #[test]
+    fn a_damaged_gpt_is_rewritten_from_the_good_copy() {
+        let Table::Gpt(mut gpt) = Table::new(Style::Gpt, GEO).unwrap() else { panic!() };
+        assert!(Table::Gpt(gpt.clone()).repair_gpt(GEO).is_err(), "nothing to repair");
+        gpt.primary_ok = false;
+        let Table::Gpt(fixed) = Table::Gpt(gpt.clone()).repair_gpt(GEO).unwrap() else { panic!() };
+        assert!(fixed.primary_ok && fixed.backup_ok);
+        let smaller = Geometry { total_sectors: GEO.total_sectors - 2048, ..GEO };
+        assert!(Table::Gpt(gpt).repair_gpt(smaller).is_err(), "copied from a larger disk");
     }
 }

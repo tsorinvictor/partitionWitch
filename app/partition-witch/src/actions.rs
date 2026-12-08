@@ -55,6 +55,22 @@ fn disk_items(d: usize, disk: &Disk, pending: bool) -> Vec<Item> {
     }
     let protected = disk.partitions.iter().any(|p| is_protected(disk, p));
     let hint = "Windows runs from this disk.";
+    match &disk.table {
+        // Converting to basic stays hidden until it is tested on a disk Windows itself made dynamic.
+        _ if disk.dynamic.is_some() => {}
+        Ok(Table::Mbr(_)) => {
+            let op = Operation::ConvertStyle { disk: index, style: Style::Gpt };
+            items.push(when(!protected, hint, "Convert to GPT", Action::Queue(op)));
+        }
+        Ok(Table::Gpt(gpt)) => {
+            let op = Operation::ConvertStyle { disk: index, style: Style::Mbr };
+            items.push(when(!protected, hint, "Convert to MBR", Action::Queue(op)));
+            if !gpt.primary_ok || !gpt.backup_ok {
+                items.push(item("Repair GPT", Action::Queue(Operation::RepairGpt { disk: index })));
+            }
+        }
+        _ => {}
+    }
     items.push(when(
         !protected && !disk.partitions.is_empty(),
         hint,
