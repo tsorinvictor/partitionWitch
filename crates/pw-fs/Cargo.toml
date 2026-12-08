@@ -1,0 +1,9 @@
+[package]
+name = "pw-fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-core.workspace = true
+uuid.workspace = true

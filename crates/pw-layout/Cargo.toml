@@ -1,0 +1,11 @@
+[package]
+name = "pw-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-core.workspace = true
+thiserror.workspace = true
+crc32fast.workspace = true
+uuid.workspace = true
