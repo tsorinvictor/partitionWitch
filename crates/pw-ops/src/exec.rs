@@ -4,8 +4,8 @@ use pw_core::{BlockDevice, MIB, Slice};
 use pw_fs::{FormatOptions, format_exfat, format_fat, set_serial};
 use pw_layout::{Geometry, Table};
 use pw_win::{
-    Disk, Volume, VolumeLock, WinDisk, disk_info, format_ntfs, lock_range, scan_disk, set_label, set_letter,
-    update_properties, volumes, wait_for_volume,
+    Disk, Volume, VolumeLock, WinDisk, disk_info, format_ntfs, lock_range, lock_volumes, scan_disk, set_label,
+    set_letter, update_properties, volumes, wait_for_volume,
 };
 use uuid::Uuid;
 
@@ -77,6 +77,53 @@ fn format(disk: &WinDisk, index: u32, offset: u64, size: u64, spec: &FormatSpec)
     .map_err(text)
 }
 
+/// Structures of the old layout that the new table does not overwrite, as `(first_lba, sectors)`. Left behind,
+/// they could make other tools take the disk for what it was.
+fn leftovers(fresh: &Disk, op: &Operation) -> Vec<(u64, u64)> {
+    match (op, &fresh.table, &fresh.dynamic) {
+        (Operation::ToBasic { .. }, _, Some(Ok(d))) => d.ldm.metadata.clone(),
+        (Operation::ConvertStyle { .. }, Ok(Table::Gpt(g)), _) => {
+            let total = fresh.geometry().total_sectors;
+            vec![(1, g.first_usable.saturating_sub(1)), (g.last_usable + 1, total.saturating_sub(g.last_usable + 1))]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Zeroes `ranges` of sectors, after making sure none of them reaches into a partition of the new layout.
+fn erase(disk: &WinDisk, planned: &Disk, ranges: &[(u64, u64)]) -> Result<(), String> {
+    let ss = disk.sector_size() as u64;
+    let bytes: Vec<(u64, u64)> = ranges.iter().map(|&(lba, sectors)| (lba * ss, sectors * ss)).collect();
+    if bytes
+        .iter()
+        .any(|&(start, len)| planned.partitions.iter().any(|p| p.offset < start + len && start < p.offset + p.size))
+    {
+        return Err("The old partition table overlaps a partition, so nothing was changed.".into());
+    }
+    for (start, len) in bytes {
+        disk.fill(start, len, 0).map_err(text)?;
+    }
+    Ok(())
+}
+
+/// Windows sees the partitions as new volumes once the table changed, so each gets back the drive letter it had.
+fn restore_letters(index: u32, planned: &Disk) -> Result<(), String> {
+    for p in &planned.partitions {
+        let Some(old) = &p.volume else { continue };
+        let volume = match old.letter() {
+            Some(_) => mounted(index, p.offset)?,
+            None => match wait_for_volume(index, p.offset) {
+                Some(v) => v,
+                None => continue,
+            },
+        };
+        if volume.letter() != old.letter() {
+            set_letter(&volume, old.letter().and_then(|l| l.chars().next())).map_err(text)?;
+        }
+    }
+    Ok(())
+}
+
 fn run(op: &Operation, report: &mut dyn FnMut(f32), cancel: &AtomicBool) -> Result<(), String> {
     let index = op.disk();
     let fresh = scan_disk(disk_info(index).map_err(text)?, &volumes());
@@ -146,5 +193,16 @@ fn run(op: &Operation, report: &mut dyn FnMut(f32), cancel: &AtomicBool) -> Resu
             wipe(&disk, 0, disk.size(), *method, report, cancel).map_err(text)?;
             update_properties(&disk).map_err(text)
         }
+        Operation::ConvertStyle { .. } | Operation::ToBasic { .. } => {
+            let locks = match op {
+                Operation::ToBasic { .. } => lock_volumes(index).map_err(text)?,
+                _ => lock(index, 0, fresh.info.size)?,
+            };
+            erase(&disk, &planned, &leftovers(&fresh, op))?;
+            write_table(&disk, &table, geo)?;
+            drop(locks);
+            restore_letters(index, &planned)
+        }
+        Operation::RepairGpt { .. } => write_table(&disk, &table, geo),
     }
 }

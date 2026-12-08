@@ -2,15 +2,17 @@
 
 A free, open-source disk and partition manager for Windows, written in Rust.
 
-> **Status: early.** Partition Witch can create, delete, format and change partitions. It cannot move or resize
-> them yet (see [Roadmap](#roadmap)). Back up anything you care about before changing a disk.
+> **Status: early.** Partition Witch can create, delete, format and change partitions, and convert disks between
+> MBR, GPT and dynamic. It cannot move or resize partitions yet (see [Roadmap](#roadmap)). Back up anything you
+> care about before changing a disk.
 
 ## What it does today
 
 - Lists every physical disk: model, serial number, firmware, bus (NVMe, SATA, USB…), SSD or HDD, logical and physical sector size.
 - Reads MBR (including logical partitions in an extended partition) and GPT partition tables itself. For GPT it checks both the primary and the backup copy.
 - Detects FAT12/16/32, exFAT, NTFS, ReFS, ext2/3/4, Linux swap and BitLocker. Reads the label, serial number, cluster size and used/free space directly from the on-disk structures, so it also works on partitions Windows has not mounted.
-- Shows a graphical map of each disk and a properties panel for every disk, partition and unallocated area.
+- Reads the database of a Windows dynamic disk and lists its volumes: simple, spanned, striped, mirrored or RAID-5.
+- Shows a graphical map of each disk and a properties panel for every disk, partition and unallocated area, including whether each partition is aligned.
 - Drive health: NVMe health log, or SATA SMART attributes with thresholds.
 - Browses files on a mounted partition, read-only.
 - Space analyzer: finds which folders use the most space.
@@ -22,8 +24,11 @@ Changing disks:
 - Format as FAT, FAT32 (any size, including over 32 GB), exFAT or NTFS. FAT and exFAT are written by Partition Witch itself; NTFS uses Windows' formatter for now.
 - Change the label, drive letter, serial number, MBR type ID or GPT type GUID; mark a partition active; hide or unhide it.
 - Wipe a partition or a whole disk with zeros, ones, random data or three passes.
+- Convert a disk from MBR to GPT or back without losing data: every partition stays where it is and only the partition table changes. File system types and drive letters are kept. On the way to MBR, partitions beyond the fourth become logical partitions when there is a free sector before each of them, and the Microsoft Reserved partition, which holds no files, is left out.
+- Convert a dynamic disk to a basic disk without losing data, when all of its volumes are simple and it is the only disk in its disk group. Each volume becomes a partition in the same place.
+- Repair a GPT whose primary or backup copy is damaged, by rewriting it from the intact copy.
 - Check a file system with Windows' `chkdsk`, and run a surface test that maps unreadable areas.
-- The partition Windows runs from, and the EFI partition it starts from, are protected: only their label can be changed.
+- The partition Windows runs from, and the EFI partition it starts from, are protected: only their label can be changed. The disk Windows runs from cannot be converted.
 
 ## Building
 
@@ -56,7 +61,7 @@ They only ever touch the virtual disks they create, never a real disk.
 | Crate | Purpose |
 |---|---|
 | `crates/pw-core` | Block-device abstraction and shared helpers |
-| `crates/pw-layout` | MBR, EBR and GPT parsing and writing |
+| `crates/pw-layout` | MBR, EBR and GPT parsing and writing, conversions between them, dynamic disk (LDM) reading |
 | `crates/pw-fs` | File system detection, space accounting, FAT and exFAT formatting |
 | `crates/pw-win` | Windows backend: disks, volumes, locking, drive letters, drive health |
 | `crates/pw-ops` | The operation queue: planning, checking and running changes |
@@ -66,10 +71,10 @@ They only ever touch the virtual disks they create, never a real disk.
 
 1. **Read-only manager**: done.
 2. **Basic operations**: done. Create, delete, format, label, drive letter, active/hidden flags, type ID, wipe, check file system, surface test. Every change is queued and only applied when you press Apply.
-3. **Layout conversions**: MBR↔GPT without data loss, rebuild MBR, align partitions, dynamic→basic.
-4. **Move and resize**: extend, shrink, move, split and merge partitions, with a journal so an interrupted move can resume.
+3. **Layout conversions**: done. MBR↔GPT without data loss, dynamic→basic for simple volumes, GPT repair, alignment check.
+4. **Move and resize**: extend, shrink, move, split, merge and align partitions, with a journal so an interrupted move can resume.
 5. **Copy and convert**: copy partition or disk, migrate the OS to a new drive, FAT↔NTFS, change cluster size.
-6. **Recovery and tools**: partition recovery, file recovery, disk benchmark.
+6. **Recovery and tools**: partition recovery, file recovery, rebuild MBR boot code, disk benchmark.
 7. **Release**: bootable rescue media, installer, documentation.
 
 ## Clean-room policy
@@ -77,7 +82,7 @@ They only ever touch the virtual disks they create, never a real disk.
 Partition Witch is an independent project. It aims to match the *features* that commercial partition managers offer, and it shares no code or assets with any of them.
 
 - We never decompile, disassemble or debug other partition tools, and never copy their code, text, icons or screen layouts.
-- On-disk formats are implemented from public specifications: the UEFI specification (GPT), Microsoft's published FAT and exFAT specifications, public NTFS and ext4 format documentation, and the Windows SDK documentation for system APIs.
+- On-disk formats are implemented from public specifications: the UEFI specification (GPT), Microsoft's published FAT and exFAT specifications, public NTFS, ext4 and Logical Disk Manager (dynamic disk) format documentation, and the Windows SDK documentation for system APIs.
 - We read documentation about formats, but never copy source code from other projects, including open-source ones with incompatible licenses.
 
 Contributions must follow the same rules.

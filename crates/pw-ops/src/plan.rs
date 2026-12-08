@@ -8,6 +8,7 @@ use pw_win::{Disk, Partition, Volume, free_letters};
 use crate::{FormatSpec, Operation};
 
 const PROTECTED: &str = "Windows runs or starts from this partition, so it cannot be changed while Windows is running.";
+const SYSTEM_DISK: &str = "Windows runs from this disk. Converting it would stop Windows from starting.";
 
 /// The partition Windows runs from, and the EFI system partition it boots from.
 pub fn is_protected(disk: &Disk, p: &Partition) -> bool {
@@ -77,6 +78,23 @@ fn mbr_type_for(kind: FsKind, current: u8) -> u8 {
         _ => 0x07,
     };
     if is_hidden(current) && current != 0x27 { visible | 0x10 } else { visible }
+}
+
+/// Gives FAT partitions the MBR type Windows expects for them: a converted table starts them all as 0x07.
+fn match_fs_types(disk: &mut Disk) -> Result<(), String> {
+    let mut table = table_of(disk)?;
+    if !matches!(table, Table::Mbr(_)) {
+        return Ok(());
+    }
+    for p in &disk.partitions {
+        if let (PartitionEntry::Mbr(m), Ok(fs)) = (&p.entry, &p.fs)
+            && matches!(m.type_id, 0x07 | 0x17)
+        {
+            table.set_mbr_type(m.first_lba, mbr_type_for(fs.kind, m.type_id)).map_err(|e| e.to_string())?;
+        }
+    }
+    rebuild(disk, table);
+    Ok(())
 }
 
 fn letters_in(disks: &[Disk]) -> Vec<char> {
@@ -259,6 +277,37 @@ pub fn apply(disks: &mut [Disk], op: &Operation) -> Result<(), String> {
             let i = changeable(disk, *offset)?;
             disk.partitions[i].fs = Ok(unformatted());
         }
+        Operation::ConvertStyle { style, .. } => {
+            if disk.has_system() {
+                return Err(SYSTEM_DISK.into());
+            }
+            let table = table_of(disk)?.convert(*style, geo).map_err(|e| e.to_string())?;
+            rebuild(disk, table);
+            match_fs_types(disk)?;
+        }
+        Operation::ToBasic { .. } => {
+            if disk.has_system() {
+                return Err(SYSTEM_DISK.into());
+            }
+            let dynamic = match &disk.dynamic {
+                Some(Ok(d)) => d.clone(),
+                Some(Err(e)) => return Err(format!("The dynamic disk database cannot be read: {e}")),
+                None => return Err("This is not a dynamic disk.".into()),
+            };
+            let table = table_of(disk)?.to_basic(&dynamic.ldm, geo).map_err(|e| e.to_string())?;
+            rebuild(disk, table);
+            for (v, (fs, volume)) in dynamic.ldm.volumes.iter().zip(dynamic.contents) {
+                let i = partition_at(disk, v.extents[0].0 * ss)?;
+                disk.partitions[i].fs = fs;
+                disk.partitions[i].volume = volume;
+            }
+            disk.dynamic = None;
+            match_fs_types(disk)?;
+        }
+        Operation::RepairGpt { .. } => {
+            let table = table_of(disk)?.repair_gpt(geo).map_err(|e| e.to_string())?;
+            rebuild(disk, table);
+        }
     }
     Ok(())
 }
@@ -275,8 +324,8 @@ pub fn simulate(disks: &[Disk], ops: &[Operation]) -> Result<Vec<Disk>, String> 
 #[cfg(test)]
 mod tests {
     use pw_core::MIB;
-    use pw_layout::Style;
-    use pw_win::DiskInfo;
+    use pw_layout::{Ldm, LdmKind, LdmVolume, MbrPartition, Style};
+    use pw_win::{DiskInfo, Dynamic};
 
     use super::*;
     use crate::{FsChoice, WipeMethod};
@@ -295,7 +344,7 @@ mod tests {
             sector_size: 512,
             physical_sector_size: None,
         };
-        Disk { info, table: Ok(table), partitions: Vec::new() }
+        Disk { info, table: Ok(table), partitions: Vec::new(), dynamic: None }
     }
 
     fn spec(fs: FsChoice, label: &str) -> FormatSpec {
@@ -439,5 +488,109 @@ mod tests {
         let planned = simulate(&disks, &ops).unwrap();
         assert!(matches!(planned[0].table, Ok(Table::Mbr(_))));
         assert!(planned[0].partitions.is_empty());
+    }
+
+    fn mbr_type(disk: &Disk, i: usize) -> u8 {
+        match &disk.partitions[i].entry {
+            PartitionEntry::Mbr(m) => m.type_id,
+            PartitionEntry::Gpt(_) => panic!("expected MBR"),
+        }
+    }
+
+    fn letter(disk: &Disk, i: usize) -> Option<&str> {
+        disk.partitions[i].volume.as_ref()?.letter()
+    }
+
+    #[test]
+    fn style_conversion_keeps_partitions_file_systems_and_letters() {
+        let disks = vec![disk(1, 500, Table::Uninitialized)];
+        let mut ops = vec![
+            Operation::Initialize { disk: 1, style: Style::Mbr },
+            create(1, 100, Some(spec(FsChoice::Fat32, "photos"))),
+            Operation::SetLetter { disk: 1, offset: MIB, letter: Some('Q') },
+            create(101, 100, Some(spec(FsChoice::Ntfs, ""))),
+            Operation::ConvertStyle { disk: 1, style: Style::Gpt },
+        ];
+        let gpt = simulate(&disks, &ops).unwrap().remove(0);
+        assert!(matches!(gpt.table, Ok(Table::Gpt(_))));
+        assert_eq!(gpt.partitions.iter().map(|p| p.offset).collect::<Vec<_>>(), vec![MIB, 101 * MIB]);
+        assert_eq!(gpt.partitions[0].fs.as_ref().unwrap().kind, FsKind::Fat32);
+        assert_eq!(letter(&gpt, 0), Some("Q:\\"));
+
+        ops.push(Operation::ConvertStyle { disk: 1, style: Style::Mbr });
+        let mbr = simulate(&disks, &ops).unwrap().remove(0);
+        assert_eq!((mbr_type(&mbr, 0), mbr_type(&mbr, 1)), (0x0C, 0x07), "FAT32 gets its own type back");
+        assert_eq!(letter(&mbr, 0), Some("Q:\\"));
+    }
+
+    #[test]
+    fn the_system_disk_is_not_converted() {
+        let disks = system_disk();
+        let err = simulate(&disks, &[Operation::ConvertStyle { disk: 1, style: Style::Mbr }]).unwrap_err();
+        assert!(err.contains("Windows runs from this disk"), "{err}");
+    }
+
+    fn dynamic_disk(volumes: Vec<LdmVolume>, contents: Vec<(FsInfo, Option<char>)>) -> Vec<Disk> {
+        let container =
+            MbrPartition { bootable: false, type_id: 0x42, first_lba: 2048, sectors: 400 * 2048, ebr_lba: None };
+        let mut d = disk(1, 500, Table::Mbr(pw_layout::Mbr { partitions: vec![container], ..pw_layout::Mbr::new(7) }));
+        let contents = contents
+            .into_iter()
+            .map(|(fs, letter)| {
+                let volume = Volume {
+                    guid_path: r"\\?\Volume{0}\".into(),
+                    mount_points: letter.map(|l| format!("{l}:\\")).into_iter().collect(),
+                    extents: Vec::new(),
+                };
+                (Ok(fs), Some(volume))
+            })
+            .collect();
+        d.dynamic = Some(Ok(Dynamic { ldm: Ldm { disks: 1, volumes, metadata: Vec::new() }, contents }));
+        let table = d.table.clone().unwrap();
+        rebuild(&mut d, table);
+        vec![d]
+    }
+
+    fn fs(kind: FsKind, label: &str) -> FsInfo {
+        FsInfo { label: Some(label.into()), ..planned_fs(kind, String::new(), &spec(FsChoice::Ntfs, ""), MIB) }
+    }
+
+    fn simple(first_mib: u64, size_mib: u64) -> LdmVolume {
+        LdmVolume { name: "Volume".into(), kind: LdmKind::Simple, extents: vec![(first_mib * 2048, size_mib * 2048)] }
+    }
+
+    #[test]
+    fn dynamic_volumes_become_partitions_with_their_contents() {
+        let disks = dynamic_disk(
+            vec![simple(1, 100), simple(150, 50)],
+            vec![(fs(FsKind::Ntfs, "DATA"), Some('R')), (fs(FsKind::Fat32, "SMALL"), None)],
+        );
+        let basic = simulate(&disks, &[Operation::ToBasic { disk: 1 }]).unwrap().remove(0);
+        assert!(basic.dynamic.is_none());
+        let found: Vec<_> = basic
+            .partitions
+            .iter()
+            .map(|p| (p.offset, p.size, p.fs.as_ref().unwrap().label.clone().unwrap()))
+            .collect();
+        assert_eq!(found, vec![(MIB, 100 * MIB, "DATA".into()), (150 * MIB, 50 * MIB, "SMALL".into())]);
+        assert_eq!((mbr_type(&basic, 0), mbr_type(&basic, 1)), (0x07, 0x0C));
+        assert_eq!((letter(&basic, 0), letter(&basic, 1)), (Some("R:\\"), None));
+
+        assert!(simulate(std::slice::from_ref(&basic), &[Operation::ToBasic { disk: 1 }]).is_err(), "already basic");
+        let spanned = LdmVolume { kind: LdmKind::Spanned, ..simple(1, 100) };
+        let disks = dynamic_disk(vec![spanned], vec![(fs(FsKind::Ntfs, "SPAN"), None)]);
+        assert!(simulate(&disks, &[Operation::ToBasic { disk: 1 }]).is_err());
+    }
+
+    #[test]
+    fn only_a_damaged_gpt_is_repaired() {
+        let Table::Gpt(mut gpt) = Table::new(Style::Gpt, disk(1, 500, Table::Uninitialized).geometry()).unwrap() else {
+            panic!()
+        };
+        let repair = [Operation::RepairGpt { disk: 1 }];
+        assert!(simulate(&[disk(1, 500, Table::Gpt(gpt.clone()))], &repair).is_err());
+        gpt.backup_ok = false;
+        let fixed = simulate(&[disk(1, 500, Table::Gpt(gpt))], &repair).unwrap().remove(0);
+        assert!(matches!(fixed.table, Ok(Table::Gpt(g)) if g.primary_ok && g.backup_ok));
     }
 }

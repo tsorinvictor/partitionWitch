@@ -72,6 +72,25 @@ pub fn lock_range(disk: u32, offset: u64, len: u64) -> io::Result<Vec<VolumeLock
     Ok(locks)
 }
 
+/// Locks every volume with a part on the disk, through its volume name. Dynamic volumes need this: they are not
+/// partitions, so `lock_range` cannot find them.
+pub fn lock_volumes(disk: u32) -> io::Result<Vec<VolumeLock>> {
+    let mut locks = Vec::new();
+    for v in volumes().iter().filter(|v| v.extents.iter().any(|x| x.disk == disk)) {
+        let file = open(v.guid_path.trim_end_matches('\\'), Access::ReadWrite)?;
+        ioctl(&file, FSCTL_LOCK_VOLUME, &[], 0).map_err(|e| {
+            let name = v.letter().unwrap_or(&v.guid_path);
+            io::Error::new(
+                e.kind(),
+                format!("The volume {name} is in use. Close the programs and windows using it, then try again."),
+            )
+        })?;
+        ioctl(&file, FSCTL_DISMOUNT_VOLUME, &[], 0)?;
+        locks.push(VolumeLock { _file: file });
+    }
+    Ok(locks)
+}
+
 pub fn set_label(volume: &Volume, label: &str) -> io::Result<()> {
     let (root, label) = (wide(&volume.guid_path), wide(label));
     // SAFETY: both strings are NUL-terminated and outlive the call.
