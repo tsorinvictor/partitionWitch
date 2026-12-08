@@ -53,8 +53,9 @@ impl TestDisk {
 
 impl Drop for TestDisk {
     fn drop(&mut self) {
-        let p = self.path.display();
-        diskpart(&format!("select vdisk file=\"{p}\"\ndetach vdisk noerr\n"));
+        let script = format!("select vdisk file=\"{}\"\ndetach vdisk noerr\n", self.path.display());
+        // A panic here while a failing test unwinds would abort the run and lose the test's own message.
+        std::panic::catch_unwind(|| diskpart(&script)).ok();
         fs::remove_file(&self.path).ok();
     }
 }
@@ -402,13 +403,13 @@ fn dynamic_volumes_become_partitions(name: &str, style_command: &str, expected_s
 }
 
 #[test]
-#[ignore = "needs administrator rights and diskpart"]
+#[ignore = "needs administrator rights and a Windows that can still create dynamic disks"]
 fn dynamic_mbr_disk_becomes_basic() {
     dynamic_volumes_become_partitions("dynamic-mbr", "convert mbr", "MBR");
 }
 
 #[test]
-#[ignore = "needs administrator rights and diskpart"]
+#[ignore = "needs administrator rights and a Windows that can still create dynamic disks"]
 fn dynamic_gpt_disk_becomes_basic() {
     dynamic_volumes_become_partitions("dynamic-gpt", "convert gpt", "GPT");
 }

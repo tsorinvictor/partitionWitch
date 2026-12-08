@@ -25,7 +25,6 @@ Changing disks:
 - Change the label, drive letter, serial number, MBR type ID or GPT type GUID; mark a partition active; hide or unhide it.
 - Wipe a partition or a whole disk with zeros, ones, random data or three passes.
 - Convert a disk from MBR to GPT or back without losing data: every partition stays where it is and only the partition table changes. File system types and drive letters are kept. On the way to MBR, partitions beyond the fourth become logical partitions when there is a free sector before each of them, and the Microsoft Reserved partition, which holds no files, is left out.
-- Convert a dynamic disk to a basic disk without losing data, when all of its volumes are simple and it is the only disk in its disk group. Each volume becomes a partition in the same place.
 - Repair a GPT whose primary or backup copy is damaged, by rewriting it from the intact copy.
 - Check a file system with Windows' `chkdsk`, and run a surface test that maps unreadable areas.
 - The partition Windows runs from, and the EFI partition it starts from, are protected: only their label can be changed. The disk Windows runs from cannot be converted.
@@ -54,7 +53,7 @@ Integration tests create temporary VHDX virtual disks with `diskpart`. Some form
 cargo test -p pw-ops -- --ignored --test-threads=1
 ```
 
-They only ever touch the virtual disks they create, never a real disk.
+They only ever touch the virtual disks they create, never a real disk. Recent Windows 11 builds can no longer create dynamic disks; there, add `--skip dynamic` to leave out the two tests that need one.
 
 ## Project layout
 
@@ -71,7 +70,7 @@ They only ever touch the virtual disks they create, never a real disk.
 
 1. **Read-only manager**: done.
 2. **Basic operations**: done. Create, delete, format, label, drive letter, active/hidden flags, type ID, wipe, check file system, surface test. Every change is queued and only applied when you press Apply.
-3. **Layout conversions**: done. MBR↔GPT without data loss, dynamic→basic for simple volumes, GPT repair, alignment check.
+3. **Layout conversions**: done. MBR↔GPT without data loss, GPT repair, alignment check. Dynamic→basic for simple volumes is written but hidden until it is tested on a disk Windows itself made dynamic.
 4. **Move and resize**: extend, shrink, move, split, merge and align partitions, with a journal so an interrupted move can resume.
 5. **Copy and convert**: copy partition or disk, migrate the OS to a new drive, FAT↔NTFS, change cluster size.
 6. **Recovery and tools**: partition recovery, file recovery, rebuild MBR boot code, disk benchmark.
