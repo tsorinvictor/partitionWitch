@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+crc32fast.workspace = true
 pw-core.workspace = true
 pw-fs.workspace = true
 pw-layout.workspace = true

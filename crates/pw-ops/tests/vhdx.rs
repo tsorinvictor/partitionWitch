@@ -6,7 +6,7 @@ use std::{env, fs, path::PathBuf, process::Command, sync::atomic::AtomicBool, th
 use pw_core::{BlockDevice, MIB};
 use pw_fs::FsKind;
 use pw_layout::{Style, Table};
-use pw_ops::{FormatSpec, FsChoice, Operation, WipeMethod, execute, simulate};
+use pw_ops::{FormatSpec, FsChoice, Operation, WipeMethod, execute, interrupted_move, resume_move, simulate};
 use pw_win::{Disk, WinDisk, check_volume, disk_info, free_letters, scan_disk, volumes};
 
 const DISK_MB: u32 = 512;
@@ -412,6 +412,120 @@ fn dynamic_mbr_disk_becomes_basic() {
 #[ignore = "needs administrator rights and a Windows that can still create dynamic disks"]
 fn dynamic_gpt_disk_becomes_basic() {
     dynamic_volumes_become_partitions("dynamic-gpt", "convert gpt", "GPT");
+}
+
+fn resize(disk: u32, offset: u64, new_offset: u64, new_size: u64) -> Operation {
+    Operation::Resize { disk, offset, new_offset, new_size }
+}
+
+/// The offset and size of the partition labelled `label`.
+fn labelled(index: u32, label: &str) -> (u64, u64) {
+    let p = scan(index)
+        .partitions
+        .into_iter()
+        .find(|p| p.fs.as_ref().ok().and_then(|f| f.label.as_deref()) == Some(label))
+        .unwrap_or_else(|| panic!("no partition labelled {label}"));
+    (p.offset, p.size)
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn partitions_move_resize_and_align_keeping_their_data() {
+    let letters = free_letters();
+    let (a, b) = (letters[letters.len() - 1], letters[letters.len() - 2]);
+    let disk = TestDisk::create(
+        "move",
+        &format!(
+            "convert gpt\n\
+             create partition primary size=100\nformat quick fs=ntfs label=MOVENTFS\nassign letter={a}\n\
+             create partition primary size=60\nformat quick fs=fat32 label=MOVEFAT\nassign letter={b}\n\
+             create partition primary size=60\nformat quick fs=exfat label=MOVEEXFAT\nremove noerr"
+        ),
+    );
+    let d = disk.index;
+    write_marker(a);
+    write_marker(b);
+    let (ntfs, _) = labelled(d, "MOVENTFS");
+    let (fat, fat_size) = labelled(d, "MOVEFAT");
+    let (exfat, exfat_size) = labelled(d, "MOVEEXFAT");
+
+    run_ops(d, &[resize(d, exfat, exfat + 50 * MIB, exfat_size)]);
+    run_ops(d, &[resize(d, fat, fat + MIB / 2, fat_size)]);
+    assert_marker(b);
+    run_ops(d, &[resize(d, fat + MIB / 2, fat + MIB, fat_size)]);
+    assert_marker(b);
+    let ntfs_moved = ntfs + 10 * MIB;
+    let done = run_ops(d, &[resize(d, ntfs, ntfs, 60 * MIB), resize(d, ntfs, ntfs_moved, 90 * MIB)]);
+    assert_eq!(done.partitions.iter().find(|p| p.offset == ntfs_moved).map(|p| p.size), Some(90 * MIB));
+    assert_marker(a);
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn a_logical_partition_moves_with_its_extended_partition() {
+    let letter = *free_letters().last().expect("a free drive letter");
+    let disk = TestDisk::create(
+        "move-mbr",
+        &format!(
+            "convert mbr\n\
+             create partition primary size=50\nformat quick fs=ntfs label=FIRST\nremove noerr\n\
+             create partition extended size=150 offset=71680\n\
+             create partition logical size=80\nformat quick fs=ntfs label=LOGICAL\nassign letter={letter}"
+        ),
+    );
+    let d = disk.index;
+    write_marker(letter);
+    let (logical, _) = labelled(d, "LOGICAL");
+    let before = scan(d);
+    let (start, _) = before.table.as_ref().unwrap().room(logical / 512, before.geometry()).unwrap();
+    let new_offset = (start * 512).next_multiple_of(MIB);
+
+    let done = run_ops(d, &[resize(d, logical, new_offset, 200 * MIB)]);
+    assert_marker(letter);
+    let Ok(Table::Mbr(mbr)) = &done.table else { panic!("expected MBR") };
+    let extended = mbr.extended().expect("an extended partition");
+    assert!(
+        extended.first_lba * 512 < new_offset
+            && (extended.first_lba + extended.sectors) * 512 >= new_offset + 200 * MIB
+    );
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn an_interrupted_move_is_finished_later() {
+    let letter = *free_letters().last().expect("a free drive letter");
+    let disk = TestDisk::create(
+        "resume",
+        &format!(
+            "convert gpt\ncreate partition primary size=200\nformat quick fs=ntfs label=RESUME\nassign letter={letter}"
+        ),
+    );
+    let d = disk.index;
+    write_marker(letter);
+    let (offset, size) = labelled(d, "RESUME");
+
+    let cancel = AtomicBool::new(false);
+    let stop_after_first_chunk = &mut |p: pw_ops::Progress| {
+        if p.fraction > 0.0 && p.fraction < 1.0 {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    let stopped = execute(&[resize(d, offset, offset + MIB, size)], stop_after_first_chunk, &cancel);
+    assert!(stopped.unwrap_err().contains("Stopped in the middle"));
+    let found = interrupted_move().expect("the move's journal");
+    assert!(found.resumable, "{}", found.description);
+    assert!(scan(d).partitions.iter().all(|p| p.offset != offset), "the half-moved partition is out of the table");
+    assert!(execute(&[], &mut |_| {}, &AtomicBool::new(false)).is_err(), "other changes wait for the move");
+
+    resume_move(&mut |_| {}, &AtomicBool::new(false)).expect("the move should finish");
+    assert!(interrupted_move().is_none());
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(labelled(d, "RESUME"), (offset + MIB, size));
+    assert_marker(letter);
+    let moved = scan(d).partitions.into_iter().find(|p| p.offset == offset + MIB).unwrap();
+    let (clean, report) = check_volume(moved.volume.as_ref().expect("a mounted volume"), false).unwrap();
+    assert!(clean, "chkdsk found problems:\n{report}");
+    assert_matches_windows(d);
 }
 
 #[test]

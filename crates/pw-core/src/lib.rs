@@ -10,6 +10,11 @@ pub trait BlockDevice: Send + Sync {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()>;
 
+    /// Returns once everything written so far is stored on the device itself, past any cache.
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     fn read_vec(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         let mut buf = vec![0; len];
         self.read_at(offset, &mut buf)?;
@@ -107,6 +112,10 @@ impl BlockDevice for Slice<'_> {
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
         check_range(offset, buf.len(), self.size)?;
         self.dev.write_at(self.offset + offset, buf)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        self.dev.flush()
     }
 }
 

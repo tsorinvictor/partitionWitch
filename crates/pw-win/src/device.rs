@@ -254,4 +254,8 @@ impl BlockDevice for WinDisk {
         }
         Ok(())
     }
+
+    fn flush(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
 }

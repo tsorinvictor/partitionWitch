@@ -1,4 +1,5 @@
 mod exec;
+mod mover;
 mod plan;
 mod wipe;
 
@@ -7,7 +8,7 @@ use pw_fs::FsKind;
 use pw_layout::{Style, types::gpt_type_name};
 use uuid::Uuid;
 
-pub use exec::{Progress, execute};
+pub use exec::{Interrupted, Progress, execute, forget_move, interrupted_move, resume_move};
 pub use plan::{apply, available_letters, is_protected, simulate};
 pub use wipe::wipe;
 
@@ -70,8 +71,8 @@ impl WipeMethod {
     }
 }
 
-/// One queued change. Disks are named by their Windows number and partitions by their byte offset on the disk,
-/// which none of these operations change.
+/// One queued change. Disks are named by their Windows number and partitions by their byte offset on the disk;
+/// after a `Resize` that moves a partition, later changes name it by its new offset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     Initialize {
@@ -163,6 +164,13 @@ pub enum Operation {
     RepairGpt {
         disk: u32,
     },
+    /// Moves the partition at `offset` to `new_offset`, gives it `new_size`, or both.
+    Resize {
+        disk: u32,
+        offset: u64,
+        new_offset: u64,
+        new_size: u64,
+    },
 }
 
 impl Operation {
@@ -186,7 +194,8 @@ impl Operation {
             | Self::WipeDisk { disk, .. }
             | Self::ConvertStyle { disk, .. }
             | Self::ToBasic { disk }
-            | Self::RepairGpt { disk } => disk,
+            | Self::RepairGpt { disk }
+            | Self::Resize { disk, .. } => disk,
         }
     }
 
@@ -228,6 +237,15 @@ impl Operation {
             Self::ConvertStyle { disk, style } => format!("Convert disk {disk} to {style:?}"),
             Self::ToBasic { disk } => format!("Convert disk {disk} to a basic disk"),
             Self::RepairGpt { disk } => format!("Repair the GPT of disk {disk}"),
+            Self::Resize { disk, offset, new_offset, new_size } if new_offset == offset => {
+                format!("Resize {} to {}", at(disk, offset), human_size(*new_size))
+            }
+            Self::Resize { disk, offset, new_offset, new_size } => format!(
+                "Move {} to {}, with a size of {}",
+                at(disk, offset),
+                human_size(*new_offset),
+                human_size(*new_size)
+            ),
         }
     }
 }

@@ -5,7 +5,7 @@ use std::{
 
 use eframe::egui::{self, Context, Id, Modal, RichText, ScrollArea, Ui};
 use pw_core::human_size;
-use pw_ops::{Operation, apply, available_letters, is_protected, simulate};
+use pw_ops::{Interrupted, Operation, apply, available_letters, forget_move, interrupted_move, is_protected, simulate};
 use pw_win::{Disk, scan_disks};
 
 use crate::{
@@ -49,6 +49,8 @@ pub struct App {
     dialog: Option<Dialog>,
     message: Option<(String, String)>,
     confirm_apply: bool,
+    /// What an interrupted move was doing, while the user has not chosen whether to finish it yet.
+    interrupted: Option<Interrupted>,
     applying: Option<ApplyWindow>,
     health: Option<HealthWindow>,
     explorer: Option<Explorer>,
@@ -69,6 +71,7 @@ impl App {
             dialog: None,
             message: None,
             confirm_apply: false,
+            interrupted: None,
             applying: None,
             health: None,
             explorer: None,
@@ -98,6 +101,7 @@ impl App {
             self.ops.clear();
             self.scan = None;
             self.selection = Selection::None;
+            self.interrupted = interrupted_move();
         }
     }
 
@@ -324,6 +328,47 @@ impl App {
         }
     }
 
+    fn interrupted(&mut self, ctx: &Context) {
+        let Some(found) = &self.interrupted else { return };
+        if self.applying.is_some() {
+            return;
+        }
+        let response = Modal::new(Id::unique("interrupted")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading("Finish the interrupted move");
+            ui.add_space(6.0);
+            ui.label(&found.description);
+            ui.add_space(6.0);
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "The partition cannot be used until the move is finished, and no other changes can be applied \
+                 before then.",
+            );
+            if !found.resumable {
+                ui.label(
+                    "Connect the disk and click Refresh to finish the move. Forget the move only if the disk is gone \
+                     for good: its partition then stays out of the partition table, half moved.",
+                );
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                let finish = found.resumable && ui.button(RichText::new("Finish the move").strong()).clicked();
+                let forget = !found.resumable && ui.button("Forget the move").clicked();
+                (finish, forget, ui.button("Later").clicked())
+            })
+            .inner
+        });
+        let (finish, forget, later) = response.inner;
+        if finish {
+            self.applying = Some(ApplyWindow::resume(ctx));
+        }
+        if forget && let Err(e) = forget_move() {
+            self.message = Some(("The move could not be forgotten".into(), e));
+        }
+        if finish || forget || later || response.should_close() {
+            self.interrupted = None;
+        }
+    }
     fn message(&mut self, ctx: &Context) {
         let Some((title, text)) = &self.message else { return };
         let response = Modal::new(Id::unique("message")).show(ctx, |ui| {
@@ -417,6 +462,9 @@ impl eframe::App for App {
             self.rescan(&ctx);
         }
         self.message(&ctx);
+        if self.message.is_none() {
+            self.interrupted(&ctx);
+        }
         if let Some(w) = &mut self.health
             && !w.show(&ctx)
         {

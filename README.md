@@ -2,9 +2,9 @@
 
 A free, open-source disk and partition manager for Windows, written in Rust.
 
-> **Status: early.** Partition Witch can create, delete, format and change partitions, and convert disks between
-> MBR, GPT and dynamic. It cannot move or resize partitions yet (see [Roadmap](#roadmap)). Back up anything you
-> care about before changing a disk.
+> **Status: early.** Partition Witch can create, delete, format, move and change partitions, resize NTFS partitions,
+> and convert disks between MBR and GPT. It cannot resize FAT or exFAT partitions, split or merge yet (see
+> [Roadmap](#roadmap)). Back up anything you care about before changing a disk.
 
 ## What it does today
 
@@ -26,6 +26,8 @@ Changing disks:
 - Wipe a partition or a whole disk with zeros, ones, random data or three passes.
 - Convert a disk from MBR to GPT or back without losing data: every partition stays where it is and only the partition table changes. File system types and drive letters are kept. On the way to MBR, partitions beyond the fourth become logical partitions when there is a free sector before each of them, and the Microsoft Reserved partition, which holds no files, is left out.
 - Repair a GPT whose primary or backup copy is damaged, by rewriting it from the intact copy.
+- Move a partition, or align it to a 1 MB boundary. Partition Witch copies the data itself and keeps a journal of its progress, so a move cut short by a crash, a power cut or an unplugged disk can be finished later. While a move runs, the partition is out of the partition table, so Windows cannot mount it half moved. A logical partition takes its extended partition along.
+- Grow or shrink an NTFS partition, using Windows' own resizing, which moves files out of the way when shrinking. Partitions whose contents Partition Witch cannot identify can grow but not shrink; other file systems can be moved but keep their size for now.
 - Check a file system with Windows' `chkdsk`, and run a surface test that maps unreadable areas.
 - The partition Windows runs from, and the EFI partition it starts from, are protected: only their label can be changed. The disk Windows runs from cannot be converted.
 
@@ -71,7 +73,7 @@ They only ever touch the virtual disks they create, never a real disk. Recent Wi
 1. **Read-only manager**: done.
 2. **Basic operations**: done. Create, delete, format, label, drive letter, active/hidden flags, type ID, wipe, check file system, surface test. Every change is queued and only applied when you press Apply.
 3. **Layout conversions**: done. MBR↔GPT without data loss, GPT repair, alignment check. Dynamic→basic for simple volumes is written but hidden until it is tested on a disk Windows itself made dynamic.
-4. **Move and resize**: extend, shrink, move, split, merge and align partitions, with a journal so an interrupted move can resume.
+4. **Move and resize**: in progress. Move, align, and grow or shrink NTFS, with a journal so an interrupted move can resume, are done. Resizing FAT and exFAT, split and merge are next.
 5. **Copy and convert**: copy partition or disk, migrate the OS to a new drive, FAT↔NTFS, change cluster size.
 6. **Recovery and tools**: partition recovery, file recovery, rebuild MBR boot code, disk benchmark.
 7. **Release**: bootable rescue media, installer, documentation.

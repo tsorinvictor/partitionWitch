@@ -1,3 +1,4 @@
+use pw_core::human_size;
 use pw_fs::{FsInfo, FsKind, check_format, validate_label};
 use pw_layout::{
     NewPartition, PartitionEntry, Table,
@@ -95,6 +96,29 @@ fn match_fs_types(disk: &mut Disk) -> Result<(), String> {
     }
     rebuild(disk, table);
     Ok(())
+}
+
+/// Whether the file system in `old` can take a partition of `new_size`, updating `info` to match.
+fn check_resize(info: &mut FsInfo, old: &Partition, new_size: u64) -> Result<(), String> {
+    match info.kind {
+        FsKind::Ntfs if old.volume.is_none() => {
+            Err("Windows has not mounted this partition, so it cannot resize its file system.".into())
+        }
+        FsKind::Ntfs => {
+            let used = info.used_bytes.unwrap_or(0);
+            if new_size <= used {
+                return Err(format!("The file system holds {}, so the partition must be larger.", human_size(used)));
+            }
+            info.total_bytes = info.total_bytes.map(|t| (t + new_size).saturating_sub(old.size));
+            Ok(())
+        }
+        FsKind::Unknown if new_size > old.size => Ok(()),
+        FsKind::Unknown => {
+            Err("Partition Witch cannot tell what this partition holds, so it can make it larger but not smaller."
+                .into())
+        }
+        kind => Err(format!("Partition Witch cannot resize {} file systems yet. It can move them.", kind.name())),
+    }
 }
 
 fn letters_in(disks: &[Disk]) -> Vec<char> {
@@ -308,6 +332,27 @@ pub fn apply(disks: &mut [Disk], op: &Operation) -> Result<(), String> {
             let table = table_of(disk)?.repair_gpt(geo).map_err(|e| e.to_string())?;
             rebuild(disk, table);
         }
+        Operation::Resize { offset, new_offset, new_size, .. } => {
+            let old = disk.partitions[changeable(disk, *offset)?].clone();
+            if new_offset % ss != 0 || new_size % ss != 0 {
+                return Err("The partition must start and end on a sector boundary.".into());
+            }
+            if (*new_offset, *new_size) == (old.offset, old.size) {
+                return Err("The partition already has this place and size.".into());
+            }
+            let mut fs = old.fs.clone();
+            if *new_size != old.size {
+                let info =
+                    fs.as_mut().map_err(|_| "The file system cannot be read, so it cannot be resized.".to_string())?;
+                check_resize(info, &old, *new_size)?;
+            }
+            let mut table = table_of(disk)?;
+            table.resize(offset / ss, new_offset / ss, new_size / ss, geo).map_err(|e| e.to_string())?;
+            rebuild(disk, table);
+            let i = partition_at(disk, *new_offset)?;
+            disk.partitions[i].fs = fs;
+            disk.partitions[i].volume = old.volume;
+        }
     }
     Ok(())
 }
@@ -435,6 +480,7 @@ mod tests {
             Operation::WipePartition { disk: 1, offset: windows, method: WipeMethod::Zeros },
             Operation::DeleteAll { disk: 1 },
             Operation::WipeDisk { disk: 1, method: WipeMethod::Zeros },
+            Operation::Resize { disk: 1, offset: windows, new_offset: windows, new_size: 200 * MIB },
         ] {
             assert!(simulate(&disks, std::slice::from_ref(&op)).is_err(), "{op:?} should be refused");
         }
@@ -442,6 +488,46 @@ mod tests {
             simulate(&disks, &[Operation::SetLabel { disk: 1, offset: windows, label: "Main".into() }]).unwrap();
         assert_eq!(renamed[0].partitions[1].fs.as_ref().unwrap().label.as_deref(), Some("Main"));
         assert!(simulate(&disks, &[create(401, 50, None)]).is_ok(), "free space on the system disk is fine");
+    }
+
+    #[test]
+    fn partitions_move_and_resize_as_far_as_their_file_system_allows() {
+        let disks = vec![disk(1, 500, Table::Uninitialized)];
+        let resize = |offset: u64, new_offset: u64, new_size: u64| Operation::Resize {
+            disk: 1,
+            offset: offset * MIB,
+            new_offset: new_offset * MIB,
+            new_size: new_size * MIB,
+        };
+        let with = |more: &[Operation]| {
+            let mut ops = vec![
+                Operation::Initialize { disk: 1, style: Style::Gpt },
+                create(1, 100, Some(spec(FsChoice::Fat32, "MOVE ME"))),
+                create(111, 50, None),
+                Operation::Create {
+                    disk: 1,
+                    offset: 201 * MIB,
+                    size: 100 * MIB,
+                    logical: false,
+                    format: Some(spec(FsChoice::Ntfs, "Big")),
+                    letter: Some('Q'),
+                },
+            ];
+            ops.extend_from_slice(more);
+            simulate(&disks, &ops).map(|mut d| d.remove(0))
+        };
+
+        let moved = with(&[resize(1, 11, 100), Operation::SetLabel { disk: 1, offset: 11 * MIB, label: "x".into() }]);
+        let fat = &moved.unwrap().partitions[0];
+        assert_eq!((fat.offset, fat.fs.as_ref().unwrap().kind), (11 * MIB, FsKind::Fat32));
+        assert!(with(&[resize(1, 105, 100)]).is_err(), "into the next partition");
+        assert!(with(&[resize(1, 1, 90)]).is_err(), "FAT cannot be resized");
+        assert!(with(&[resize(111, 111, 40)]).is_err(), "unknown contents cannot shrink");
+        assert_eq!(with(&[resize(111, 111, 80)]).unwrap().partitions[1].size, 80 * MIB);
+
+        let ntfs = with(&[resize(201, 201, 50)]).unwrap().partitions.remove(2);
+        assert_eq!((ntfs.size, ntfs.volume.unwrap().letter()), (50 * MIB, Some("Q:\\")));
+        assert!(with(&[resize(201, 201, 100)]).is_err(), "nothing to change");
     }
 
     #[test]

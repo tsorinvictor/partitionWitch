@@ -5,7 +5,7 @@ use pw_layout::{
     types::{GPT_TYPES, gpt_type_name, mbr_type_name},
 };
 use pw_ops::{FormatSpec, FsChoice, Operation, WipeMethod};
-use pw_win::Disk;
+use pw_win::{Disk, Partition};
 use uuid::Uuid;
 
 const CLUSTER_SIZES: [u32; 10] = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
@@ -25,8 +25,20 @@ pub struct CreateForm {
 }
 
 #[derive(Clone)]
+pub struct ResizeForm {
+    disk: u32,
+    offset: u64,
+    size: u64,
+    /// The bytes the partition may occupy, as `[start, end)`.
+    room: (u64, u64),
+    new_offset: u64,
+    new_size: u64,
+}
+
+#[derive(Clone)]
 pub enum Dialog {
     Create(CreateForm),
+    Resize(ResizeForm),
     Format { disk: u32, offset: u64, spec: FormatSpec },
     Label { disk: u32, offset: u64, label: String },
     Letter { disk: u32, offset: u64, letter: Option<char>, current: Option<char> },
@@ -73,6 +85,24 @@ impl Dialog {
         })
     }
 
+    pub fn resize(disk: &Disk, p: &Partition) -> Self {
+        let ss = disk.info.sector_size as u64;
+        let room = match &disk.table {
+            Ok(t) => {
+                t.room(p.offset / ss, disk.geometry()).map_or((p.offset, p.offset + p.size), |(s, e)| (s * ss, e * ss))
+            }
+            Err(_) => (p.offset, p.offset + p.size),
+        };
+        Self::Resize(ResizeForm {
+            disk: disk.info.index,
+            offset: p.offset,
+            size: p.size,
+            room,
+            new_offset: p.offset,
+            new_size: p.size,
+        })
+    }
+
     pub fn format(disk: u32, offset: u64) -> Self {
         Self::Format { disk, offset, spec: blank_spec() }
     }
@@ -80,6 +110,7 @@ impl Dialog {
     fn title(&self) -> &'static str {
         match self {
             Self::Create(_) => "Create partition",
+            Self::Resize(_) => "Move or resize partition",
             Self::Format { .. } => "Format partition",
             Self::Label { .. } => "Change label",
             Self::Letter { .. } => "Change drive letter",
@@ -121,6 +152,7 @@ impl Dialog {
     fn body(&mut self, ui: &mut Ui, letters: &[char]) -> Result<Operation, String> {
         match self {
             Self::Create(f) => create_body(ui, f, letters),
+            Self::Resize(f) => resize_body(ui, f),
             Self::Format { disk, offset, spec } => {
                 ui.colored_label(ui.visuals().warn_fg_color, "Formatting erases everything on the partition.");
                 spec_editor(ui, spec);
@@ -235,6 +267,43 @@ fn create_body(ui: &mut Ui, f: &mut CreateForm, letters: &[char]) -> Result<Oper
         format: f.format.then(|| f.spec.clone()),
         letter: f.letter,
     })
+}
+
+/// Sizes are edited in whole MB from the first 1 MB boundary of the room; untouched values keep their exact bytes.
+fn resize_body(ui: &mut Ui, f: &mut ResizeForm) -> Result<Operation, String> {
+    let (start, end) = f.room;
+    let base = start.next_multiple_of(MIB);
+    let span = end.saturating_sub(base) / MIB;
+    let mut before = f.new_offset.saturating_sub(base) / MIB;
+    let mut size = f.new_size / MIB;
+    egui::Grid::new("resize").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("Space before:");
+        if ui.add(DragValue::new(&mut before).range(0..=span.saturating_sub(1)).suffix(" MB")).changed() {
+            f.new_offset = base + before * MIB;
+        }
+        ui.end_row();
+        ui.label("Size:");
+        if ui.add(DragValue::new(&mut size).range(1..=span.saturating_sub(before).max(1)).suffix(" MB")).changed() {
+            f.new_size = size * MIB;
+        }
+        ui.end_row();
+        ui.label("Space after:");
+        ui.label(human_size(end.saturating_sub(f.new_offset + f.new_size)));
+        ui.end_row();
+    });
+    ui.add_space(4.0);
+    ui.weak("NTFS partitions can grow and shrink. Other file systems can be moved, but keep their size.");
+    if f.new_offset != f.offset {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "Moving rewrites all of the partition's data, which can take a long time. If it is interrupted, \
+             Partition Witch offers to finish the move the next time it starts.",
+        );
+    }
+    if (f.new_offset, f.new_size) == (f.offset, f.size) {
+        return Err("Change the space before or the size.".into());
+    }
+    Ok(Operation::Resize { disk: f.disk, offset: f.offset, new_offset: f.new_offset, new_size: f.new_size })
 }
 
 fn spec_editor(ui: &mut Ui, spec: &mut FormatSpec) {

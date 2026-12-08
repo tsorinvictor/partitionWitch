@@ -171,6 +171,22 @@ pub fn format_ntfs(volume: &Volume, label: &str, cluster_size: Option<u32>) -> i
     if ok { Ok(()) } else { Err(io::Error::other(format!("NTFS format failed: {}", output.trim()))) }
 }
 
+/// Resizes the partition at `offset` and its NTFS file system with Windows' own tools, which move files out of the
+/// way when shrinking.
+pub fn resize_partition(disk: u32, offset: u64, size: u64) -> io::Result<()> {
+    let command = format!(
+        "$p = Get-Partition -DiskNumber {disk} | Where-Object Offset -eq {offset}; \
+         if (-not $p) {{ throw 'The partition is gone.' }}; \
+         $p | Resize-Partition -Size {size} -ErrorAction Stop"
+    );
+    let (ok, output) = run("powershell", &["-NoProfile", "-NonInteractive", "-Command", &command])?;
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("Windows could not resize the partition: {}", output.trim())))
+    }
+}
+
 /// Runs Windows' `chkdsk` on the volume. Returns whether it found the volume clean, and its report.
 pub fn check_volume(volume: &Volume, fix: bool) -> io::Result<(bool, String)> {
     let path = volume.guid_path.trim_end_matches('\\');

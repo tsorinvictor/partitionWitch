@@ -427,6 +427,74 @@ impl Table {
         Ok(())
     }
 
+    /// The sectors the partition at `first_lba` may occupy when it moves or changes size without reaching into
+    /// another partition, as `[start, end)`. For a logical partition, `start` leaves room for its EBR.
+    pub fn room(&self, first_lba: u64, geo: Geometry) -> Result<(u64, u64), Error> {
+        let (start, end) = self.usable(geo);
+        let (own, others, lead): ((u64, u64), Vec<(u64, u64)>, u64) = match self {
+            Self::Uninitialized => return Err(not_found(first_lba)),
+            Self::Gpt(gpt) => {
+                let p = gpt.partitions.iter().find(|p| p.first_lba == first_lba).ok_or(not_found(first_lba))?;
+                let others = gpt.partitions.iter().filter(|q| *q != p).map(|q| (q.first_lba, q.sectors())).collect();
+                ((p.first_lba, p.sectors()), others, 0)
+            }
+            Self::Mbr(mbr) => {
+                let p = mbr
+                    .partitions
+                    .iter()
+                    .find(|p| p.first_lba == first_lba && !is_extended(p.type_id))
+                    .ok_or(not_found(first_lba))?;
+                // A logical partition may take the extended partition along; a primary must stay out of it.
+                let others = mbr
+                    .partitions
+                    .iter()
+                    .filter(|q| *q != p && !(p.is_logical() && !q.is_logical() && is_extended(q.type_id)))
+                    .map(footprint)
+                    .collect();
+                (footprint(p), others, first_lba - footprint(p).0)
+            }
+        };
+        let before = others.iter().map(|o| o.0 + o.1).filter(|&e| e <= own.0).max().unwrap_or(start);
+        let after = others.iter().map(|o| o.0).filter(|&s| s >= own.0 + own.1).min().unwrap_or(end);
+        Ok((before + lead, after))
+    }
+
+    /// Moves the partition at `first_lba` to `new_first_lba` and gives it `new_sectors`, inside its `room`. A
+    /// logical partition keeps its EBR the same distance before it, and the extended partition grows to hold it.
+    pub fn resize(&mut self, first_lba: u64, new_first_lba: u64, new_sectors: u64, geo: Geometry) -> Result<(), Error> {
+        let (start, end) = self.room(first_lba, geo)?;
+        if new_sectors == 0 || new_first_lba < start || new_first_lba + new_sectors > end {
+            return Err(invalid("The partition would reach into another partition or past the disk's usable space."));
+        }
+        match self {
+            Self::Uninitialized => return Err(not_found(first_lba)),
+            Self::Gpt(gpt) => {
+                let p = gpt_mut(gpt, first_lba)?;
+                p.first_lba = new_first_lba;
+                p.last_lba = new_first_lba + new_sectors - 1;
+            }
+            Self::Mbr(mbr) => {
+                let p = data_mut(mbr, first_lba)?;
+                p.ebr_lba = p.ebr_lba.map(|e| new_first_lba - (first_lba - e));
+                p.first_lba = new_first_lba;
+                p.sectors = new_sectors;
+                let (logical, (fp_start, fp_len)) = (p.is_logical(), footprint(p));
+                if logical {
+                    let ext = mbr
+                        .partitions
+                        .iter_mut()
+                        .find(|q| !q.is_logical() && is_extended(q.type_id))
+                        .ok_or(invalid("The extended partition is missing."))?;
+                    let ext_end = (ext.first_lba + ext.sectors).max(fp_start + fp_len);
+                    ext.first_lba = ext.first_lba.min(fp_start);
+                    ext.sectors = ext_end - ext.first_lba;
+                }
+                normalize(mbr);
+            }
+        }
+        Ok(())
+    }
+
     /// The same partitions under the other partition style, each left exactly where it is, so no data moves.
     /// Microsoft Reserved partitions hold no files and MBR has no type for them, so an MBR leaves them out.
     pub fn convert(&self, style: Style, geo: Geometry) -> Result<Self, Error> {
@@ -660,6 +728,39 @@ mod tests {
         let Table::Mbr(m) = &read else { panic!() };
         assert!(m.extended().is_none());
         assert_eq!(starts(&read), vec![2048]);
+    }
+
+    #[test]
+    fn partitions_move_and_resize_within_their_room() {
+        let mut t = Table::new(Style::Gpt, GEO).unwrap();
+        for start in [1, 20, 40] {
+            t.add(new(start, 10, false), GEO).unwrap();
+        }
+        assert_eq!(t.room(20 * 2048, GEO).unwrap(), (11 * 2048, 40 * 2048));
+        t.resize(20 * 2048, 12 * 2048, 28 * 2048, GEO).unwrap();
+        assert_eq!(starts(&t), vec![2048, 12 * 2048, 40 * 2048]);
+        assert!(t.resize(12 * 2048, 10 * 2048, 10 * 2048, GEO).is_err(), "into the partition before");
+        assert!(t.resize(12 * 2048, 12 * 2048, 29 * 2048, GEO).is_err(), "into the partition after");
+        assert!(t.resize(40 * 2048, 190 * 2048, 10 * 2048, GEO).is_err(), "into the backup GPT");
+        assert_eq!(write_and_read(&t), t);
+    }
+
+    #[test]
+    fn a_logical_partition_takes_its_ebr_and_the_extended_partition_along() {
+        let mut t = mbr();
+        t.add(new(1, 10, false), GEO).unwrap();
+        t.add(new(100, 10, false), GEO).unwrap();
+        t.add(new(20, 20, true), GEO).unwrap();
+        assert_eq!(t.room(21 * 2048, GEO).unwrap(), (12 * 2048, 100 * 2048));
+
+        t.resize(21 * 2048, 12 * 2048, 87 * 2048, GEO).unwrap();
+        let Table::Mbr(m) = &t else { panic!() };
+        assert_eq!(m.extended().map(|e| (e.first_lba, e.sectors)), Some((11 * 2048, 89 * 2048)));
+        let logical = m.partitions.iter().find(|p| p.is_logical()).unwrap();
+        assert_eq!((logical.ebr_lba, logical.first_lba), (Some(11 * 2048), 12 * 2048));
+        assert_eq!(write_and_read(&t), t);
+        assert!(t.resize(12 * 2048, 12 * 2048, 89 * 2048, GEO).is_err(), "into the primary after it");
+        assert!(t.resize(2048, 5 * 2048, 10 * 2048, GEO).is_err(), "a primary into the extended partition");
     }
 
     #[test]

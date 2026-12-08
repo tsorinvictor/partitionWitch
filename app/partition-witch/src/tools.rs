@@ -10,7 +10,7 @@ use std::{
 
 use eframe::egui::{self, Color32, Context, Id, Modal, ProgressBar, RichText, ScrollArea, Sense, vec2};
 use pw_core::{BlockDevice, MIB, human_size};
-use pw_ops::{Operation, Progress, execute};
+use pw_ops::{Operation, Progress, execute, resume_move};
 use pw_win::{Volume, WinDisk, check_volume};
 
 type Report = std::io::Result<(bool, String)>;
@@ -233,7 +233,10 @@ enum Message {
     Done(Result<(), String>),
 }
 
-/// Runs the pending operations and shows their progress. Nothing else can be clicked meanwhile.
+type Job = Box<dyn FnOnce(&mut dyn FnMut(Progress), &AtomicBool) -> Result<(), String> + Send>;
+
+/// Runs the pending operations, or finishes an interrupted move, and shows the progress. Nothing else can be clicked
+/// meanwhile.
 pub struct ApplyWindow {
     rx: Receiver<Message>,
     cancel: Arc<AtomicBool>,
@@ -242,12 +245,19 @@ pub struct ApplyWindow {
 
 impl ApplyWindow {
     pub fn start(ops: Vec<Operation>, ctx: &Context) -> Self {
+        Self::run(Box::new(move |progress, cancel| execute(&ops, progress, cancel)), ctx)
+    }
+
+    pub fn resume(ctx: &Context) -> Self {
+        Self::run(Box::new(resume_move), ctx)
+    }
+
+    fn run(job: Job, ctx: &Context) -> Self {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let (stop, ctx) = (cancel.clone(), ctx.clone());
         thread::spawn(move || {
-            let result = execute(
-                &ops,
+            let result = job(
                 &mut |p| {
                     let _ = tx.send(Message::Progress(p));
                     ctx.request_repaint();
@@ -282,7 +292,10 @@ impl ApplyWindow {
             let stopping = self.cancel.load(Ordering::Relaxed);
             let stop = ui
                 .add_enabled(!stopping, egui::Button::new(if stopping { "Stopping…" } else { "Stop" }))
-                .on_hover_text("Stops a wipe in progress, or before the next step starts. Finished steps stay done.");
+                .on_hover_text(
+                    "Stops a wipe or move in progress, or before the next step starts. Finished steps stay done, and \
+                     a stopped move can be finished later.",
+                );
             if stop.clicked() {
                 self.cancel.store(true, Ordering::Relaxed);
             }

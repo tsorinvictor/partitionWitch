@@ -462,42 +462,61 @@ pub fn format_exfat(dev: &dyn BlockDevice, opts: &FormatOptions) -> io::Result<(
     write_exfat_boot_regions(dev, &boot)
 }
 
-/// Changes the volume serial number of a FAT, exFAT or NTFS file system, including its backup boot sector.
-pub fn set_serial(dev: &dyn BlockDevice, serial: u32) -> io::Result<()> {
+/// Writes `value` at byte `at` of the boot sector of a FAT, exFAT or NTFS file system of `kind`, and of its backup.
+fn patch_boot(dev: &dyn BlockDevice, kind: FsKind, at: usize, value: &[u8]) -> io::Result<()> {
     let bps = dev.sector_size() as u64;
-    let kind = probe(dev)?.kind;
     let mut boot = dev.read_vec(0, bps as usize)?;
+    boot[at..at + value.len()].copy_from_slice(value);
     match kind {
-        FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 => {
-            let fat32 = kind == FsKind::Fat32;
-            let at = if fat32 { 67 } else { 39 };
-            if boot[at - 1] != 0x29 {
-                return Err(invalid_input("This FAT volume has no serial number field."));
-            }
-            put32(&mut boot, at, serial);
+        FsKind::ExFat => write_exfat_boot_regions(dev, &boot),
+        FsKind::Fat32 => {
             dev.write_at(0, &boot)?;
             let backup = u16_at(&boot, 50) as u64;
-            if fat32 && backup != 0 && backup != 0xFFFF {
-                dev.write_at(backup * bps + at as u64, &serial.to_le_bytes())?;
+            if backup != 0 && backup != 0xFFFF {
+                dev.write_at(backup * bps + at as u64, value)?;
             }
-        }
-        FsKind::ExFat => {
-            put32(&mut boot, 100, serial);
-            let mut region = dev.read_vec(0, (EXFAT_BOOT_REGION * bps) as usize)?;
-            region[..bps as usize].copy_from_slice(&boot);
-            write_exfat_boot_regions(dev, &region[..bps as usize])?;
+            Ok(())
         }
         FsKind::Ntfs => {
-            put32(&mut boot, 72, serial);
             dev.write_at(0, &boot)?;
             let backup = dev.size() / bps * bps - bps;
             if dev.read_vec(backup + 3, 8)? == b"NTFS    " {
-                dev.write_at(backup + 72, &serial.to_le_bytes())?;
+                dev.write_at(backup + at as u64, value)?;
             }
+            Ok(())
         }
-        other => return Err(invalid_input(format!("{} volumes have no serial number to change.", other.name()))),
+        _ => dev.write_at(0, &boot),
     }
-    Ok(())
+}
+
+/// Changes the volume serial number of a FAT, exFAT or NTFS file system, including its backup boot sector.
+pub fn set_serial(dev: &dyn BlockDevice, serial: u32) -> io::Result<()> {
+    let kind = probe(dev)?.kind;
+    let at = match kind {
+        FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 => {
+            let at = if kind == FsKind::Fat32 { 67 } else { 39 };
+            if dev.read_vec(at as u64 - 1, 1)?[0] != 0x29 {
+                return Err(invalid_input("This FAT volume has no serial number field."));
+            }
+            at
+        }
+        FsKind::ExFat => 100,
+        FsKind::Ntfs => 72,
+        other => return Err(invalid_input(format!("{} volumes have no serial number to change.", other.name()))),
+    };
+    patch_boot(dev, kind, at, &serial.to_le_bytes())
+}
+
+/// Records in the boot sector of a FAT, exFAT or NTFS file system where its partition now starts, as boot code
+/// expects. Other file systems keep no such field and are left alone.
+pub fn set_partition_offset(dev: &dyn BlockDevice, sectors: u64) -> io::Result<()> {
+    match probe(dev)?.kind {
+        kind @ (FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 | FsKind::Ntfs) => {
+            patch_boot(dev, kind, 28, &(sectors.min(u32::MAX as u64) as u32).to_le_bytes())
+        }
+        FsKind::ExFat => patch_boot(dev, FsKind::ExFat, 64, &sectors.to_le_bytes()),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -621,6 +640,29 @@ mod tests {
 
         let blank = disk(1);
         assert!(set_serial(&blank, 1).is_err());
+    }
+
+    #[test]
+    fn partition_offsets_change_everywhere() {
+        let fat = disk(64);
+        format_fat(&fat, true, &opts("")).unwrap();
+        set_partition_offset(&fat, 4096).unwrap();
+        for at in [28, 6 * 512 + 28] {
+            assert_eq!(fat.read_vec(at, 4).unwrap(), 4096u32.to_le_bytes());
+        }
+
+        let ex = disk(64);
+        format_exfat(&ex, &opts("")).unwrap();
+        set_partition_offset(&ex, 1 << 33).unwrap();
+        let region = ex.read_vec(0, 12 * 512).unwrap();
+        assert_eq!(region[64..72], (1u64 << 33).to_le_bytes());
+        let checksum = exfat_checksum(&region[..11 * 512], &[106, 107, 112]);
+        assert_eq!(u32::from_le_bytes(region[11 * 512..11 * 512 + 4].try_into().unwrap()), checksum);
+        assert_eq!(region, ex.read_vec(12 * 512, 12 * 512).unwrap());
+
+        let blank = disk(1);
+        set_partition_offset(&blank, 1).unwrap();
+        assert!(blank.read_vec(0, 512).unwrap().iter().all(|&b| b == 0xA5), "unknown contents are left alone");
     }
 
     #[test]
