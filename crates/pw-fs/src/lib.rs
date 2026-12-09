@@ -105,32 +105,90 @@ fn serial_32(serial: u32) -> String {
     format!("{:04X}-{:04X}", serial >> 16, serial & 0xFFFF)
 }
 
-/// Counts set bits in the first `bits` bits of a bitmap stored in `(offset, len)` byte extents; `None` offsets are sparse zeros.
-fn count_set_bits(dev: &dyn BlockDevice, extents: &[(Option<u64>, u64)], bits: u64) -> io::Result<u64> {
-    let mut remaining = bits.div_ceil(8);
-    let mut set = 0;
-    let mut last_byte = 0u8;
+/// Calls `f` with the index and value of each byte in the first `bits` bits of a bitmap stored in `(offset, len)`
+/// byte extents, with the bits past `bits` cleared; `None` offsets are sparse zeros.
+fn scan_bitmap(
+    dev: &dyn BlockDevice,
+    extents: &[(Option<u64>, u64)],
+    bits: u64,
+    f: &mut dyn FnMut(u64, u8),
+) -> io::Result<()> {
+    let bytes = bits.div_ceil(8);
+    let mut index = 0;
     for &(offset, len) in extents {
         let mut done = 0;
-        while done < len && remaining > 0 {
-            let n = (len - done).min(4 * MIB).min(remaining);
+        while done < len && index < bytes {
+            let n = (len - done).min(4 * MIB).min(bytes - index);
             let buf = match offset {
                 Some(o) => dev.read_vec(o + done, n as usize)?,
                 None => vec![0; n as usize],
             };
-            set += buf.iter().map(|b| b.count_ones() as u64).sum::<u64>();
-            last_byte = *buf.last().unwrap();
+            for &b in &buf {
+                let last = index == bytes - 1 && !bits.is_multiple_of(8);
+                f(index, if last { b & ((1 << (bits % 8)) - 1) } else { b });
+                index += 1;
+            }
             done += n;
-            remaining -= n;
         }
     }
-    if remaining > 0 {
+    if index < bytes {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "bitmap is shorter than the volume"));
     }
-    if !bits.is_multiple_of(8) {
-        set -= (last_byte >> (bits % 8)).count_ones() as u64;
-    }
+    Ok(())
+}
+
+fn count_set_bits(dev: &dyn BlockDevice, extents: &[(Option<u64>, u64)], bits: u64) -> io::Result<u64> {
+    let mut set = 0;
+    scan_bitmap(dev, extents, bits, &mut |_, b| set += b.count_ones() as u64)?;
     Ok(set)
+}
+
+/// Byte ranges, added in order along the partition, with touching ranges joined.
+#[derive(Default)]
+struct Runs(Vec<(u64, u64)>);
+
+impl Runs {
+    fn add(&mut self, at: u64, len: u64) {
+        match self.0.last_mut() {
+            Some((start, n)) if *start + *n == at => *n += len,
+            _ if len > 0 => self.0.push((at, len)),
+            _ => {}
+        }
+    }
+
+    /// Adds the units whose bits are set in a bitmap, unit `i` lying at `base + i * unit`.
+    fn add_bitmap(
+        &mut self,
+        dev: &dyn BlockDevice,
+        extents: &[(Option<u64>, u64)],
+        bits: u64,
+        base: u64,
+        unit: u64,
+    ) -> io::Result<()> {
+        scan_bitmap(dev, extents, bits, &mut |index, b| match b {
+            0 => {}
+            0xFF => self.add(base + index * 8 * unit, 8 * unit),
+            _ => {
+                (0..8).filter(|bit| b & (1 << bit) != 0).for_each(|bit| self.add(base + (index * 8 + bit) * unit, unit))
+            }
+        })
+    }
+}
+
+/// The byte ranges of `dev` (one partition) a copy must carry over: the file system's own structures and the
+/// clusters in use. `None` when Partition Witch cannot tell which bytes are in use, so all of them are.
+pub fn used_ranges(dev: &dyn BlockDevice) -> io::Result<Option<Vec<(u64, u64)>>> {
+    let bs = dev.read_vec(0, 512)?;
+    let mut runs = Runs::default();
+    let end = match probe(dev)?.kind {
+        FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 => fat::used_ranges(dev, &bs, &mut runs)?,
+        FsKind::ExFat => exfat::used_ranges(dev, &bs, &mut runs)?,
+        FsKind::Ntfs => ntfs::used_ranges(dev, &bs, &mut runs)?,
+        _ => return Ok(None),
+    };
+    // Past the last cluster: NTFS keeps its backup boot sector there.
+    runs.add(end, dev.size().saturating_sub(end));
+    Ok(Some(runs.0))
 }
 
 #[cfg(test)]

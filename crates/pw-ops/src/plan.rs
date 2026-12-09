@@ -1,8 +1,8 @@
-use pw_core::human_size;
+use pw_core::{MIB, human_size};
 use pw_fs::{FsInfo, FsKind, check_format, check_resize as check_fs_resize, validate_label};
 use pw_layout::{
-    NewPartition, PartitionEntry, Table,
-    types::{GPT_BASIC_DATA, GPT_EFI_SYSTEM, GPT_WINDOWS_RECOVERY, is_hidden},
+    Geometry, NewPartition, PartitionEntry, Style, Table,
+    types::{GPT_BASIC_DATA, GPT_EFI_SYSTEM, GPT_WINDOWS_RECOVERY, gpt_type_for_mbr, is_hidden, mbr_type_for_gpt},
 };
 use pw_win::{Disk, Partition, Volume, free_letters};
 
@@ -10,6 +10,7 @@ use crate::{FormatSpec, Operation};
 
 const PROTECTED: &str = "Windows runs or starts from this partition, so it cannot be changed while Windows is running.";
 const SYSTEM_DISK: &str = "Windows runs from this disk. Converting it would stop Windows from starting.";
+const LIVE: &str = "Windows runs or starts from this partition, so it cannot be copied while Windows is running.";
 
 /// The partition Windows runs from, and the EFI system partition it boots from.
 pub fn is_protected(disk: &Disk, p: &Partition) -> bool {
@@ -201,6 +202,169 @@ pub(crate) fn merge_ops(disk: &Disk, offset: u64, other: u64, folder: &str) -> R
     ])
 }
 
+fn disk_of(disks: &[Disk], index: u32) -> Result<&Disk, String> {
+    disks.iter().find(|d| d.info.index == index).ok_or_else(|| format!("Disk {index} was not found."))
+}
+
+/// Adds a partition of the same type as `source` in the free region `(first_lba, sectors)`, with its attributes and
+/// name on GPT, and returns its first sector.
+pub(crate) fn add_like(
+    table: &mut Table,
+    source: &Partition,
+    first_lba: u64,
+    sectors: u64,
+    logical: bool,
+    geo: Geometry,
+) -> Result<u64, String> {
+    let kind = source.fs.as_ref().map_or(FsKind::Unknown, |f| f.kind);
+    let (mbr_type, gpt_type, attributes, name) = match &source.entry {
+        PartitionEntry::Mbr(m) => {
+            let (guid, attributes) = gpt_type_for_mbr(m.type_id).unwrap_or((GPT_BASIC_DATA, 0));
+            (m.type_id, guid, attributes, "Basic data partition".to_string())
+        }
+        PartitionEntry::Gpt(g) => (
+            mbr_type_for_gpt(&g.type_guid, g.attributes).unwrap_or_else(|| mbr_type_for(kind, 0)),
+            g.type_guid,
+            g.attributes,
+            g.name.clone(),
+        ),
+    };
+    let new = NewPartition { first_lba, sectors, logical, mbr_type, gpt_type, name };
+    let first_lba = table.add(new, geo).map_err(|e| e.to_string())?;
+    if let Table::Gpt(gpt) = table
+        && let Some(p) = gpt.partitions.iter_mut().find(|p| p.first_lba == first_lba)
+    {
+        p.attributes = attributes;
+    }
+    Ok(first_lba)
+}
+
+/// The partition a copy is made from, checked that it can be copied onto a disk with sectors of `sector_size`.
+fn copy_source(disks: &[Disk], from_disk: u32, from_offset: u64, sector_size: u32) -> Result<Partition, String> {
+    let from = disk_of(disks, from_disk)?;
+    let p = &from.partitions[partition_at(from, from_offset)?];
+    if is_protected(from, p) {
+        return Err(LIVE.into());
+    }
+    if from.info.sector_size != sector_size {
+        return Err(format!(
+            "Disk {from_disk} has sectors of {} bytes and the other disk {sector_size}, and a file system cannot be \
+             copied between them.",
+            from.info.sector_size
+        ));
+    }
+    Ok(p.clone())
+}
+
+/// The table `disk` starts from when `from` is copied onto it: empty, of the same style, with the same MBR boot code.
+fn blank_like(from: &Disk, disk: &Disk) -> Result<Table, String> {
+    let style = match &from.table {
+        Ok(Table::Mbr(_)) => Style::Mbr,
+        Ok(Table::Gpt(_)) => Style::Gpt,
+        _ => return Err(format!("Disk {} has no partitions to copy.", from.info.index)),
+    };
+    let mut table = Table::new(style, disk.geometry()).map_err(|e| e.to_string())?;
+    if let (Table::Mbr(new), Ok(Table::Mbr(old))) = (&mut table, &from.table) {
+        new.boot_code.clone_from(&old.boot_code);
+    }
+    Ok(table)
+}
+
+/// Whether a disk copy grows `p` when it fills the disk: data partitions whose file system can grow.
+fn grows(p: &Partition) -> bool {
+    let data = match &p.entry {
+        PartitionEntry::Mbr(m) => matches!(m.type_id, 0x01 | 0x04 | 0x06 | 0x07 | 0x0B | 0x0C | 0x0E),
+        PartitionEntry::Gpt(g) => g.type_guid == GPT_BASIC_DATA,
+    };
+    let kind = p.fs.as_ref().map_or(FsKind::Unknown, |f| f.kind);
+    data && match kind {
+        FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 | FsKind::ExFat => true,
+        // Windows grows NTFS, and only on a volume it mounts.
+        FsKind::Ntfs => p.volume.is_some(),
+        _ => false,
+    }
+}
+
+/// The copies of `parts`, in order along the disk, each `growth` larger, and where the last one ends. The gap before
+/// each partition stays as it was, but a logical partition needs 1 MiB before it for its EBR.
+fn lay_out(
+    parts: &[&Partition],
+    growth: &dyn Fn(&Partition) -> u64,
+    from_disk: u32,
+    disk: u32,
+    every_sector: bool,
+) -> (Vec<Operation>, u64) {
+    let mut ops = Vec::new();
+    let (mut source_end, mut cursor) = (0, 0);
+    for &p in parts {
+        let logical = matches!(&p.entry, PartitionEntry::Mbr(m) if m.is_logical());
+        let ebr = if logical { MIB } else { 0 };
+        let size = p.size + growth(p);
+        let region = (cursor + p.offset.saturating_sub(source_end)).saturating_sub(ebr).max(cursor);
+        ops.push(Operation::Copy {
+            from_disk,
+            from_offset: p.offset,
+            disk,
+            offset: region,
+            size: ebr + size,
+            logical,
+            letter: None,
+            every_sector,
+        });
+        if matches!(&p.entry, PartitionEntry::Mbr(m) if m.bootable) {
+            ops.push(Operation::SetActive { disk, offset: region + ebr, active: true });
+        }
+        (source_end, cursor) = (p.offset + p.size, region + ebr + size);
+    }
+    (ops, cursor)
+}
+
+/// The empty table `disk` gets when `from_disk` is copied onto it, and the copies to make on it in order.
+pub(crate) fn copy_disk_ops(
+    disks: &[Disk],
+    from_disk: u32,
+    disk: u32,
+    fit: bool,
+    every_sector: bool,
+) -> Result<(Table, Vec<Operation>), String> {
+    if from_disk == disk {
+        return Err("Choose another disk to copy onto.".into());
+    }
+    let (from, to) = (disk_of(disks, from_disk)?, disk_of(disks, disk)?);
+    if to.partitions.iter().any(|p| is_protected(to, p)) {
+        return Err(PROTECTED.replace("this partition", "this disk"));
+    }
+    if from.dynamic.is_some() {
+        return Err("Dynamic disks cannot be copied.".into());
+    }
+    let table = blank_like(from, to)?;
+    let mut parts: Vec<&Partition> = from.partitions.iter().collect();
+    if parts.is_empty() {
+        return Err(format!("Disk {from_disk} has no partitions to copy."));
+    }
+    parts.sort_by_key(|p| p.offset);
+
+    let ss = to.info.sector_size as u64;
+    let end = table.usable(to.geometry()).1 * ss;
+    // Laid out at their own sizes first: copying can move logical partitions on, to make room for their EBRs, so
+    // only the end of that layout tells how much space is left to grow into.
+    let (_, packed_end) = lay_out(&parts, &|_| 0, from_disk, disk, every_sector);
+    let extra = end.saturating_sub(packed_end);
+    let growing: u128 = parts.iter().filter(|p| grows(p)).map(|p| p.size as u128).sum();
+    let growth = |p: &Partition| match fit && grows(p) {
+        true => (extra as u128 * p.size as u128 / growing) as u64 / MIB * MIB,
+        false => 0,
+    };
+    let (ops, cursor) = lay_out(&parts, &growth, from_disk, disk, every_sector);
+    if cursor > end {
+        return Err(format!(
+            "Disk {disk} is too small: the partitions of disk {from_disk} need {}.",
+            human_size(cursor + (to.info.size - end))
+        ));
+    }
+    Ok((table, ops))
+}
+
 fn letters_in(disks: &[Disk]) -> Vec<char> {
     disks.iter().flat_map(|d| &d.partitions).filter_map(|p| p.volume.as_ref()?.letter()?.chars().next()).collect()
 }
@@ -225,11 +389,29 @@ fn with_letter(volume: Option<&Volume>, letter: Option<char>) -> Option<Volume> 
 
 /// Applies `op` to the in-memory disks, or explains why it cannot be done.
 pub fn apply(disks: &mut [Disk], op: &Operation) -> Result<(), String> {
-    if let Operation::Create { letter: Some(l), .. } | Operation::SetLetter { letter: Some(l), .. } = op
+    if let Operation::Create { letter: Some(l), .. }
+    | Operation::SetLetter { letter: Some(l), .. }
+    | Operation::Copy { letter: Some(l), .. } = op
         && letters_in(disks).contains(l)
     {
         return Err(format!("The letter {l}: is already in use."));
     }
+    let source = match op {
+        Operation::Copy { from_disk, from_offset, .. } => {
+            Some(copy_source(disks, *from_disk, *from_offset, disk_of(disks, op.disk())?.info.sector_size)?)
+        }
+        Operation::CopyDisk { from_disk, disk, fit, every_sector } => {
+            let (table, copies) = copy_disk_ops(disks, *from_disk, *disk, *fit, *every_sector)?;
+            let target = disks.iter_mut().find(|d| d.info.index == *disk).unwrap();
+            target.dynamic = None;
+            rebuild(target, table);
+            for sub in copies {
+                apply(disks, &sub)?;
+            }
+            return Ok(());
+        }
+        _ => None,
+    };
     let disk = disks
         .iter_mut()
         .find(|d| d.info.index == op.disk())
@@ -434,7 +616,35 @@ pub fn apply(disks: &mut [Disk], op: &Operation) -> Result<(), String> {
             let table = table_of(disk)?.repair_gpt(geo).map_err(|e| e.to_string())?;
             rebuild(disk, table);
         }
-        Operation::Split { .. } | Operation::Merge { .. } => unreachable!("handled above"),
+        Operation::Split { .. } | Operation::Merge { .. } | Operation::CopyDisk { .. } => {
+            unreachable!("handled above")
+        }
+        Operation::Copy { offset, size, logical, letter, .. } => {
+            let source = source.unwrap();
+            if offset % ss != 0 || size % ss != 0 {
+                return Err("The partition must start and end on a sector boundary.".into());
+            }
+            let mut table = table_of(disk)?;
+            let first_lba = add_like(&mut table, &source, offset / ss, size / ss, *logical, geo)?;
+            let new_size = table.data_partitions().iter().find(|p| p.first_lba() == first_lba).unwrap().sectors() * ss;
+            if new_size < source.size {
+                return Err(format!(
+                    "The copy needs {} of free space.",
+                    human_size(source.size + size.saturating_sub(new_size))
+                ));
+            }
+            let mut fs = source.fs.clone();
+            if new_size > source.size {
+                let info = fs.as_mut().map_err(|_| {
+                    "The file system cannot be read, so the copy must be the same size as the partition.".to_string()
+                })?;
+                check_resize(info, &source, new_size)?;
+            }
+            rebuild(disk, table);
+            let p = disk.partitions.iter_mut().find(|p| p.offset == first_lba * ss).unwrap();
+            p.fs = fs;
+            p.volume = with_letter(None, *letter);
+        }
         Operation::Resize { offset, new_offset, new_size, .. } => {
             let old = disk.partitions[changeable(disk, *offset)?].clone();
             if new_offset % ss != 0 || new_size % ss != 0 {
@@ -723,6 +933,144 @@ mod tests {
         let mut unmounted = disks.clone();
         unmounted[0].partitions[1].volume = None;
         assert!(simulate(&unmounted, &[merge(1, 101, "x")]).unwrap_err().contains("mounted"));
+    }
+
+    fn with_blank(mut disks: Vec<Disk>, index: u32, mib: u64) -> Vec<Disk> {
+        disks.push(disk(index, mib, Table::Uninitialized));
+        disks
+    }
+
+    fn copy(from_offset: u64, disk: u32, offset: u64, size: u64, letter: Option<char>) -> Operation {
+        Operation::Copy {
+            from_disk: 1,
+            from_offset: from_offset * MIB,
+            disk,
+            offset: offset * MIB,
+            size: size * MIB,
+            logical: false,
+            letter,
+            every_sector: false,
+        }
+    }
+
+    #[test]
+    fn a_copy_takes_free_space_and_grows_to_fill_it() {
+        let disks = with_blank(two_volumes((FsKind::ExFat, 99, 30), (FsKind::Ntfs, 99, 30)), 2, 500);
+        let init = Operation::Initialize { disk: 2, style: Style::Mbr };
+        let planned = simulate(&disks, &[init.clone(), copy(1, 2, 1, 150, Some('Q'))]).unwrap();
+        let p = &planned[1].partitions[0];
+        let fs = p.fs.as_ref().unwrap();
+        assert_eq!((p.offset, p.size, fs.kind), (MIB, 150 * MIB, FsKind::ExFat));
+        assert_eq!(fs.total_bytes, Some(149 * MIB), "the file system grows with the partition");
+        assert_eq!(mbr_type(&planned[1], 0), 0x07, "a GPT basic data partition is 0x07 on MBR");
+        assert_eq!(letter(&planned[1], 0), Some("Q:\\"));
+        assert_eq!(planned[0].table, disks[0].table, "the source disk is untouched");
+
+        let same_disk = simulate(&disks, &[copy(101, 1, 201, 100, None)]).unwrap().remove(0);
+        assert_eq!(same_disk.partitions.len(), 3);
+        assert_eq!(same_disk.partitions[2].fs.as_ref().unwrap().kind, FsKind::Ntfs);
+
+        assert!(simulate(&disks, &[init.clone(), copy(1, 2, 1, 50, None)]).unwrap_err().contains("needs"));
+        assert!(simulate(&disks, &[copy(1, 1, 150, 100, None)]).is_err(), "over another partition");
+        let taken = [init, copy(1, 2, 1, 150, Some('Q')), copy(101, 2, 200, 150, Some('Q'))];
+        assert!(simulate(&disks, &taken).unwrap_err().contains("in use"));
+    }
+
+    #[test]
+    fn what_cannot_be_copied_is_refused() {
+        let disks = with_blank(system_disk(), 2, 500);
+        let init = Operation::Initialize { disk: 2, style: Style::Gpt };
+        let err = simulate(&disks, &[init.clone(), copy(101, 2, 1, 400, None)]).unwrap_err();
+        assert!(err.contains("while Windows is running"), "{err}");
+
+        let mut disks = with_blank(two_volumes((FsKind::ExFat, 99, 30), (FsKind::Ntfs, 99, 30)), 2, 500);
+        disks[1].info.sector_size = 4096;
+        let err = simulate(&disks, &[init, copy(1, 2, 1, 150, None)]).unwrap_err();
+        assert!(err.contains("sectors"), "{err}");
+    }
+
+    #[test]
+    fn a_disk_copy_keeps_the_layout_or_fills_the_disk() {
+        let disks = with_blank(two_volumes((FsKind::ExFat, 99, 30), (FsKind::Ntfs, 99, 30)), 2, 1000);
+        let copy_disk = |fit| Operation::CopyDisk { from_disk: 1, disk: 2, fit, every_sector: false };
+        let layout = |d: &Disk| d.partitions.iter().map(|p| (p.offset / MIB, p.size / MIB)).collect::<Vec<_>>();
+
+        let kept = simulate(&disks, &[copy_disk(false)]).unwrap().remove(1);
+        assert!(matches!(&kept.table, Ok(Table::Gpt(_))));
+        assert_eq!(layout(&kept), vec![(1, 100), (101, 100)]);
+        let filled = simulate(&disks, &[copy_disk(true)]).unwrap().remove(1);
+        assert_eq!(layout(&filled), vec![(1, 499), (500, 499)]);
+        assert_eq!(filled.partitions[1].fs.as_ref().unwrap().kind, FsKind::Ntfs);
+
+        let small = with_blank(two_volumes((FsKind::ExFat, 99, 30), (FsKind::Ntfs, 99, 30)), 2, 150);
+        assert!(simulate(&small, &[copy_disk(false)]).unwrap_err().contains("too small"));
+        let onto_itself = Operation::CopyDisk { from_disk: 1, disk: 1, fit: false, every_sector: false };
+        assert!(simulate(&disks, &[onto_itself]).is_err());
+        let mut onto_system = system_disk();
+        onto_system[0].info.index = 2;
+        let onto_system = [two_volumes((FsKind::ExFat, 99, 30), (FsKind::Ntfs, 99, 30)), onto_system].concat();
+        assert!(simulate(&onto_system, &[copy_disk(false)]).is_err());
+    }
+
+    #[test]
+    fn a_disk_copy_keeps_logical_partitions_and_the_active_flag() {
+        let ops = [
+            Operation::Initialize { disk: 1, style: Style::Mbr },
+            create(1, 100, None),
+            Operation::SetActive { disk: 1, offset: MIB, active: true },
+            Operation::Create {
+                disk: 1,
+                offset: 101 * MIB,
+                size: 100 * MIB,
+                logical: true,
+                format: None,
+                letter: None,
+            },
+        ];
+        let disks = with_blank(simulate(&[disk(1, 500, Table::Uninitialized)], &ops).unwrap(), 2, 500);
+        let copy_disk = Operation::CopyDisk { from_disk: 1, disk: 2, fit: true, every_sector: true };
+        let copied = simulate(&disks, &[copy_disk]).unwrap().remove(1);
+        let Ok(Table::Mbr(mbr)) = &copied.table else { panic!("expected MBR") };
+        let source = disks[0].partitions.iter().map(|p| (p.offset, p.size)).collect::<Vec<_>>();
+        assert_eq!(copied.partitions.iter().map(|p| (p.offset, p.size)).collect::<Vec<_>>(), source);
+        assert!(mbr.partitions.iter().any(|p| p.bootable && p.first_lba == 2048));
+        assert!(mbr.partitions.iter().any(|p| p.is_logical()));
+    }
+
+    #[test]
+    fn a_disk_copy_fills_the_disk_when_logical_partitions_move_on() {
+        // A logical partition 63 sectors after its EBR, of no whole number of MiB: the copy needs 1 MiB for the EBR,
+        // so it moves on, and growing as if it had not would overrun the disk.
+        let lba = |mib: u64| mib * 2048;
+        let primary =
+            |type_id, first_lba, sectors| MbrPartition { bootable: false, type_id, first_lba, sectors, ebr_lba: None };
+        let logical = MbrPartition { ebr_lba: Some(lba(101)), ..primary(0x07, lba(101) + 63, lba(150) + 1000) };
+        let mbr = pw_layout::Mbr {
+            partitions: vec![primary(0x07, lba(1), lba(100)), primary(0x0F, lba(101), lba(150) + 1063), logical],
+            ..pw_layout::Mbr::new(7)
+        };
+        let mut source = disk(1, 512, Table::Mbr(mbr.clone()));
+        rebuild(&mut source, Table::Mbr(mbr));
+        for (p, kind) in source.partitions.iter_mut().zip([FsKind::ExFat, FsKind::Ntfs]) {
+            p.fs = Ok(FsInfo {
+                kind,
+                label: None,
+                serial: None,
+                cluster_size: Some(4096),
+                total_bytes: Some(p.size - MIB),
+                used_bytes: Some(10 * MIB),
+            });
+            p.volume = Some(Volume {
+                guid_path: format!(r"\\?\Volume{{{}}}\", p.offset),
+                mount_points: Vec::new(),
+                extents: Vec::new(),
+            });
+        }
+        let disks = with_blank(vec![source], 2, 512);
+        let copy_disk = Operation::CopyDisk { from_disk: 1, disk: 2, fit: true, every_sector: false };
+        let copied = simulate(&disks, &[copy_disk]).unwrap().remove(1);
+        let end = copied.partitions.iter().map(|p| p.offset + p.size).max().unwrap();
+        assert!(end <= 512 * MIB && end > 510 * MIB, "ends at {end}");
     }
 
     #[test]

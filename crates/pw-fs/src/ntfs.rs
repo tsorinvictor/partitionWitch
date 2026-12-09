@@ -1,8 +1,8 @@
 use std::io;
 
-use pw_core::{BlockDevice, u16_at, u32_at, u64_at, utf16_at};
+use pw_core::{BlockDevice, MemDisk, u16_at, u32_at, u64_at, utf16_at};
 
-use crate::{FsInfo, FsKind, count_set_bits, serial_32};
+use crate::{FsInfo, FsKind, Runs, count_set_bits, serial_32};
 
 const RECORD_VOLUME: u64 = 3;
 const RECORD_BITMAP: u64 = 6;
@@ -11,6 +11,9 @@ const ATTR_DATA: u32 = 0x80;
 const ATTR_END: u32 = 0xFFFF_FFFF;
 const FIXUP_STRIDE: usize = 512;
 
+/// Byte `(offset, len)` extents of a bitmap; `None` offsets are sparse.
+type Extents = Vec<(Option<u64>, u64)>;
+
 struct Ntfs {
     cluster_bytes: u64,
     record_bytes: u64,
@@ -18,35 +21,50 @@ struct Ntfs {
     clusters: u64,
 }
 
-pub(crate) fn probe(dev: &dyn BlockDevice, bs: &[u8]) -> FsInfo {
+fn parse(bs: &[u8]) -> Option<Ntfs> {
     let bps = u16_at(bs, 11) as u64;
     let spc = match bs[13] {
         raw if raw > 0x80 => 1u64 << (256 - raw as u32).min(31),
         raw => raw as u64,
     };
     if !matches!(bps, 512 | 1024 | 2048 | 4096) || spc == 0 {
-        return FsInfo::kind_only(FsKind::Ntfs);
+        return None;
     }
     let cluster_bytes = bps * spc;
     let record_bytes = match bs[64] as i8 {
         n if n < 0 => 1u64 << (-n as u32).min(31),
         n => n as u64 * cluster_bytes,
     };
-    let fs = Ntfs {
+    Some(Ntfs {
         cluster_bytes,
         record_bytes,
         mft_start: u64_at(bs, 48).saturating_mul(cluster_bytes),
         clusters: u64_at(bs, 40) / spc,
-    };
+    })
+}
 
+pub(crate) fn probe(dev: &dyn BlockDevice, bs: &[u8]) -> FsInfo {
+    let Some(fs) = parse(bs) else { return FsInfo::kind_only(FsKind::Ntfs) };
     FsInfo {
         kind: FsKind::Ntfs,
         label: fs.label(dev).ok().flatten(),
         serial: Some(serial_32(u32_at(bs, 72))),
-        cluster_size: Some(cluster_bytes as u32),
-        total_bytes: Some(fs.clusters * cluster_bytes),
-        used_bytes: fs.used_clusters(dev).ok().map(|n| n * cluster_bytes),
+        cluster_size: Some(fs.cluster_bytes as u32),
+        total_bytes: Some(fs.clusters * fs.cluster_bytes),
+        used_bytes: fs
+            .bitmap(dev)
+            .and_then(|(copy, extents)| count_set_bits(copy.as_ref().map_or(dev, |c| c), &extents, fs.clusters))
+            .ok()
+            .map(|n| n * fs.cluster_bytes),
     }
+}
+
+/// Adds the clusters `$Bitmap` marks as in use, the boot sector among them. Returns where the clusters end.
+pub(crate) fn used_ranges(dev: &dyn BlockDevice, bs: &[u8], runs: &mut Runs) -> io::Result<u64> {
+    let fs = parse(bs).ok_or_else(|| invalid("bad NTFS boot sector"))?;
+    let (copy, extents) = fs.bitmap(dev)?;
+    runs.add_bitmap(copy.as_ref().map_or(dev, |c| c), &extents, fs.clusters, 0, fs.cluster_bytes)?;
+    Ok(fs.clusters * fs.cluster_bytes)
 }
 
 fn invalid(msg: &str) -> io::Error {
@@ -142,21 +160,19 @@ impl Ntfs {
         Ok(find_attribute(&rec, ATTR_VOLUME_NAME).and_then(resident_value).map(|v| utf16_at(v, 0, v.len() & !1)))
     }
 
-    fn used_clusters(&self, dev: &dyn BlockDevice) -> io::Result<u64> {
+    /// Where `$Bitmap` lies: on `dev`, or, when it is resident in its MFT record, in the copy returned with it.
+    fn bitmap(&self, dev: &dyn BlockDevice) -> io::Result<(Option<MemDisk>, Extents)> {
         let rec = self.record(dev, RECORD_BITMAP)?;
         let data = find_attribute(&rec, ATTR_DATA).ok_or_else(|| invalid("$Bitmap has no data"))?;
         if data[8] == 0 {
-            let bitmap = resident_value(data).ok_or_else(|| invalid("bad resident $Bitmap"))?;
-            return Ok(bits_set(bitmap, self.clusters));
+            let bitmap = resident_value(data).ok_or_else(|| invalid("bad resident $Bitmap"))?.to_vec();
+            let len = bitmap.len() as u64;
+            return Ok((Some(MemDisk::new(bitmap, 512)), vec![(Some(0), len)]));
         }
-        let extents: Vec<_> = data_runs(data)?
+        let extents = data_runs(data)?
             .into_iter()
             .map(|(lcn, n)| (lcn.map(|l| l * self.cluster_bytes), n * self.cluster_bytes))
             .collect();
-        count_set_bits(dev, &extents, self.clusters)
+        Ok((None, extents))
     }
-}
-
-fn bits_set(bitmap: &[u8], bits: u64) -> u64 {
-    (0..bits.min(bitmap.len() as u64 * 8)).filter(|&i| bitmap[(i / 8) as usize] & (1 << (i % 8)) != 0).count() as u64
 }

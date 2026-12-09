@@ -31,7 +31,7 @@ fn when(enabled: bool, hint: &'static str, label: &'static str, action: Action) 
 pub fn items(disks: &[Disk], selection: Selection, letters: &[char], pending: bool) -> Vec<Item> {
     match selection {
         Selection::None => Vec::new(),
-        Selection::Disk(d) => disk_items(d, &disks[d], pending),
+        Selection::Disk(d) => disk_items(d, disks, pending),
         Selection::Free(d, offset, size) => {
             let disk = &disks[d];
             let ready = matches!(disk.table, Ok(Table::Mbr(_) | Table::Gpt(_)));
@@ -42,11 +42,12 @@ pub fn items(disks: &[Disk], selection: Selection, letters: &[char], pending: bo
                 Action::Open(Dialog::create(disk, offset, size, letters)),
             )]
         }
-        Selection::Partition(d, i) => partition_items(d, i, &disks[d], letters, pending),
+        Selection::Partition(d, i) => partition_items(d, i, disks, letters, pending),
     }
 }
 
-fn disk_items(d: usize, disk: &Disk, pending: bool) -> Vec<Item> {
+fn disk_items(d: usize, disks: &[Disk], pending: bool) -> Vec<Item> {
+    let disk = &disks[d];
     let index = disk.info.index;
     let mut items = Vec::new();
     if let Ok(Table::Uninitialized) = disk.table {
@@ -74,6 +75,12 @@ fn disk_items(d: usize, disk: &Disk, pending: bool) -> Vec<Item> {
     }
     items.push(when(
         !protected && !disk.partitions.is_empty(),
+        if protected { hint } else { "The disk has no partitions to copy." },
+        "Copy disk…",
+        Action::Open(Dialog::copy_disk(disks, disk)),
+    ));
+    items.push(when(
+        !protected && !disk.partitions.is_empty(),
         hint,
         "Delete all partitions",
         Action::Queue(Operation::DeleteAll { disk: index }),
@@ -89,7 +96,8 @@ fn disk_items(d: usize, disk: &Disk, pending: bool) -> Vec<Item> {
     items
 }
 
-fn partition_items(d: usize, i: usize, disk: &Disk, letters: &[char], pending: bool) -> Vec<Item> {
+fn partition_items(d: usize, i: usize, disks: &[Disk], letters: &[char], pending: bool) -> Vec<Item> {
+    let disk = &disks[d];
     let p = &disk.partitions[i];
     let (index, offset) = (disk.info.index, p.offset);
     let free = !is_protected(disk, p);
@@ -102,6 +110,12 @@ fn partition_items(d: usize, i: usize, disk: &Disk, letters: &[char], pending: b
         change("Format…", Action::Open(Dialog::format(index, offset))),
         change("Delete", Action::Queue(Operation::Delete { disk: index, offset })),
         change("Move/resize…", Action::Open(Dialog::resize(disk, p))),
+        when(
+            free,
+            "Windows runs or starts from this partition, so it cannot be copied while Windows is running.",
+            "Copy…",
+            Action::Open(Dialog::copy(disks, disk, p, letters)),
+        ),
         change("Split…", Action::Open(Dialog::split(disk, p, letters))),
         when(
             free && !neighbours(disk, p).is_empty(),
