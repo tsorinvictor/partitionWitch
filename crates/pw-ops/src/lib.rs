@@ -1,4 +1,5 @@
 mod exec;
+mod mover;
 mod plan;
 mod wipe;
 
@@ -7,7 +8,7 @@ use pw_fs::FsKind;
 use pw_layout::{Style, types::gpt_type_name};
 use uuid::Uuid;
 
-pub use exec::{Progress, execute};
+pub use exec::{Interrupted, Progress, execute, forget_move, interrupted_move, resume_move};
 pub use plan::{apply, available_letters, is_protected, simulate};
 pub use wipe::wipe;
 
@@ -70,8 +71,8 @@ impl WipeMethod {
     }
 }
 
-/// One queued change. Disks are named by their Windows number and partitions by their byte offset on the disk,
-/// which none of these operations change.
+/// One queued change. Disks are named by their Windows number and partitions by their byte offset on the disk;
+/// after a `Resize` that moves a partition, later changes name it by its new offset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     Initialize {
@@ -163,6 +164,29 @@ pub enum Operation {
     RepairGpt {
         disk: u32,
     },
+    /// Moves the partition at `offset` to `new_offset`, gives it `new_size`, or both.
+    Resize {
+        disk: u32,
+        offset: u64,
+        new_offset: u64,
+        new_size: u64,
+    },
+    /// Shrinks the partition at `offset` to `size` and creates a new partition in the space that frees.
+    Split {
+        disk: u32,
+        offset: u64,
+        size: u64,
+        format: Option<FormatSpec>,
+        letter: Option<char>,
+    },
+    /// Copies the files of the partition at `other` into `folder` on the partition at `offset`, deletes `other`,
+    /// and grows the partition at `offset` over the space.
+    Merge {
+        disk: u32,
+        offset: u64,
+        other: u64,
+        folder: String,
+    },
 }
 
 impl Operation {
@@ -186,7 +210,10 @@ impl Operation {
             | Self::WipeDisk { disk, .. }
             | Self::ConvertStyle { disk, .. }
             | Self::ToBasic { disk }
-            | Self::RepairGpt { disk } => disk,
+            | Self::RepairGpt { disk }
+            | Self::Resize { disk, .. }
+            | Self::Split { disk, .. }
+            | Self::Merge { disk, .. } => disk,
         }
     }
 
@@ -228,6 +255,26 @@ impl Operation {
             Self::ConvertStyle { disk, style } => format!("Convert disk {disk} to {style:?}"),
             Self::ToBasic { disk } => format!("Convert disk {disk} to a basic disk"),
             Self::RepairGpt { disk } => format!("Repair the GPT of disk {disk}"),
+            Self::Resize { disk, offset, new_offset, new_size } if new_offset == offset => {
+                format!("Resize {} to {}", at(disk, offset), human_size(*new_size))
+            }
+            Self::Resize { disk, offset, new_offset, new_size } => format!(
+                "Move {} {} by {}, with a size of {}",
+                at(disk, offset),
+                if new_offset > offset { "right" } else { "left" },
+                human_size(new_offset.abs_diff(*offset)),
+                human_size(*new_size)
+            ),
+            Self::Split { disk, offset, size, .. } => format!(
+                "Split {}, keeping {} in it and making a new partition from the rest",
+                at(disk, offset),
+                human_size(*size)
+            ),
+            Self::Merge { disk, offset, other, folder } => format!(
+                "Merge the partition at {} into {}, as the folder \"{folder}\"",
+                human_size(*other),
+                at(disk, offset)
+            ),
         }
     }
 }

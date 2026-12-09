@@ -1,11 +1,12 @@
 use eframe::egui::{self, ComboBox, Context, DragValue, Id, Modal, RichText, Ui};
 use pw_core::{MIB, human_size};
+use pw_fs::FsKind;
 use pw_layout::{
     Table,
     types::{GPT_TYPES, gpt_type_name, mbr_type_name},
 };
-use pw_ops::{FormatSpec, FsChoice, Operation, WipeMethod};
-use pw_win::Disk;
+use pw_ops::{FormatSpec, FsChoice, Operation, WipeMethod, is_protected};
+use pw_win::{Disk, Partition};
 use uuid::Uuid;
 
 const CLUSTER_SIZES: [u32; 10] = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
@@ -25,8 +26,43 @@ pub struct CreateForm {
 }
 
 #[derive(Clone)]
+pub struct ResizeForm {
+    disk: u32,
+    offset: u64,
+    size: u64,
+    /// The bytes the partition may occupy, as `[start, end)`.
+    room: (u64, u64),
+    new_offset: u64,
+    new_size: u64,
+}
+
+#[derive(Clone)]
+pub struct SplitForm {
+    disk: u32,
+    offset: u64,
+    size: u64,
+    first_mib: u64,
+    format: bool,
+    spec: FormatSpec,
+    letter: Option<char>,
+}
+
+#[derive(Clone)]
+pub struct MergeForm {
+    disk: u32,
+    offset: u64,
+    /// The neighbours that can be merged in, by offset, with a name to show.
+    choices: Vec<(u64, String)>,
+    other: u64,
+    folder: String,
+}
+
+#[derive(Clone)]
 pub enum Dialog {
     Create(CreateForm),
+    Resize(ResizeForm),
+    Split(SplitForm),
+    Merge(MergeForm),
     Format { disk: u32, offset: u64, spec: FormatSpec },
     Label { disk: u32, offset: u64, label: String },
     Letter { disk: u32, offset: u64, letter: Option<char>, current: Option<char> },
@@ -73,6 +109,60 @@ impl Dialog {
         })
     }
 
+    pub fn resize(disk: &Disk, p: &Partition) -> Self {
+        let ss = disk.info.sector_size as u64;
+        let room = match &disk.table {
+            Ok(t) => {
+                t.room(p.offset / ss, disk.geometry()).map_or((p.offset, p.offset + p.size), |(s, e)| (s * ss, e * ss))
+            }
+            Err(_) => (p.offset, p.offset + p.size),
+        };
+        Self::Resize(ResizeForm {
+            disk: disk.info.index,
+            offset: p.offset,
+            size: p.size,
+            room,
+            new_offset: p.offset,
+            new_size: p.size,
+        })
+    }
+
+    pub fn split(disk: &Disk, p: &Partition, letters: &[char]) -> Self {
+        let fs = match p.fs.as_ref().map(|f| f.kind) {
+            Ok(FsKind::Fat12 | FsKind::Fat16) => FsChoice::Fat,
+            Ok(FsKind::Fat32) => FsChoice::Fat32,
+            Ok(FsKind::ExFat) => FsChoice::ExFat,
+            _ => FsChoice::Ntfs,
+        };
+        Self::Split(SplitForm {
+            disk: disk.info.index,
+            offset: p.offset,
+            size: p.size,
+            first_mib: p.size / MIB / 2,
+            format: true,
+            spec: FormatSpec { fs, ..blank_spec() },
+            letter: letters.first().copied(),
+        })
+    }
+
+    pub fn merge(disk: &Disk, p: &Partition) -> Self {
+        let choices: Vec<(u64, String)> = neighbours(disk, p)
+            .into_iter()
+            .map(|q| {
+                let fs = q.fs.as_ref().ok();
+                let label = fs.and_then(|f| f.label.clone()).unwrap_or_else(|| "No label".into());
+                let kind = fs.map_or("unreadable", |f| f.kind.name());
+                (q.offset, format!("{label} ({kind}, {}, at {})", human_size(q.size), human_size(q.offset)))
+            })
+            .collect();
+        let other = choices.first().map_or(p.offset, |c| c.0);
+        let folder = neighbours(disk, p)
+            .first()
+            .and_then(|q| q.fs.as_ref().ok()?.label.clone())
+            .unwrap_or_else(|| "Merged partition".into());
+        Self::Merge(MergeForm { disk: disk.info.index, offset: p.offset, choices, other, folder })
+    }
+
     pub fn format(disk: u32, offset: u64) -> Self {
         Self::Format { disk, offset, spec: blank_spec() }
     }
@@ -80,6 +170,9 @@ impl Dialog {
     fn title(&self) -> &'static str {
         match self {
             Self::Create(_) => "Create partition",
+            Self::Resize(_) => "Move or resize partition",
+            Self::Split(_) => "Split partition",
+            Self::Merge(_) => "Merge partitions",
             Self::Format { .. } => "Format partition",
             Self::Label { .. } => "Change label",
             Self::Letter { .. } => "Change drive letter",
@@ -121,6 +214,9 @@ impl Dialog {
     fn body(&mut self, ui: &mut Ui, letters: &[char]) -> Result<Operation, String> {
         match self {
             Self::Create(f) => create_body(ui, f, letters),
+            Self::Resize(f) => resize_body(ui, f),
+            Self::Split(f) => split_body(ui, f, letters),
+            Self::Merge(f) => merge_body(ui, f),
             Self::Format { disk, offset, spec } => {
                 ui.colored_label(ui.visuals().warn_fg_color, "Formatting erases everything on the partition.");
                 spec_editor(ui, spec);
@@ -235,6 +331,112 @@ fn create_body(ui: &mut Ui, f: &mut CreateForm, letters: &[char]) -> Result<Oper
         format: f.format.then(|| f.spec.clone()),
         letter: f.letter,
     })
+}
+
+/// Sizes are edited in whole MB from the first 1 MB boundary of the room; untouched values keep their exact bytes.
+fn resize_body(ui: &mut Ui, f: &mut ResizeForm) -> Result<Operation, String> {
+    let (start, end) = f.room;
+    let base = start.next_multiple_of(MIB);
+    let span = end.saturating_sub(base) / MIB;
+    let mut before = f.new_offset.saturating_sub(base) / MIB;
+    let mut size = f.new_size / MIB;
+    egui::Grid::new("resize").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("Space before:");
+        if ui.add(DragValue::new(&mut before).range(0..=span.saturating_sub(1)).suffix(" MB")).changed() {
+            f.new_offset = base + before * MIB;
+        }
+        ui.end_row();
+        ui.label("Size:");
+        if ui.add(DragValue::new(&mut size).range(1..=span.saturating_sub(before).max(1)).suffix(" MB")).changed() {
+            f.new_size = size * MIB;
+        }
+        ui.end_row();
+        ui.label("Space after:");
+        ui.label(human_size(end.saturating_sub(f.new_offset + f.new_size)));
+        ui.end_row();
+    });
+    ui.add_space(4.0);
+    ui.weak(
+        "NTFS, FAT and exFAT partitions can grow and shrink; shrinking moves files out of the way. Other file systems \
+         can be moved, but keep their size.",
+    );
+    if f.new_offset != f.offset {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "Moving rewrites all of the partition's data, which can take a long time. If it is interrupted, \
+             Partition Witch offers to finish the move the next time it starts.",
+        );
+    }
+    if (f.new_offset, f.new_size) == (f.offset, f.size) {
+        return Err("Change the space before or the size.".into());
+    }
+    Ok(Operation::Resize { disk: f.disk, offset: f.offset, new_offset: f.new_offset, new_size: f.new_size })
+}
+
+fn split_body(ui: &mut Ui, f: &mut SplitForm, letters: &[char]) -> Result<Operation, String> {
+    let total = f.size / MIB;
+    if total < 2 {
+        return Err("The partition is too small to split.".into());
+    }
+    f.first_mib = f.first_mib.clamp(1, total - 1);
+    egui::Grid::new("split").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("This partition keeps:");
+        ui.add(DragValue::new(&mut f.first_mib).range(1..=total - 1).suffix(" MB"));
+        ui.end_row();
+        ui.label("New partition:");
+        ui.label(human_size(f.size - f.first_mib * MIB));
+        ui.end_row();
+        ui.label("Drive letter:");
+        letter_combo(ui, &mut f.letter, letters);
+        ui.end_row();
+    });
+    ui.weak("The files stay in this partition, which shrinks; files in the way are moved first.");
+    ui.checkbox(&mut f.format, "Format the new partition");
+    ui.add_enabled_ui(f.format, |ui| spec_editor(ui, &mut f.spec));
+    Ok(Operation::Split {
+        disk: f.disk,
+        offset: f.offset,
+        size: f.first_mib * MIB,
+        format: f.format.then(|| f.spec.clone()),
+        letter: f.letter,
+    })
+}
+
+fn merge_body(ui: &mut Ui, f: &mut MergeForm) -> Result<Operation, String> {
+    if f.choices.is_empty() {
+        return Err("There is no partition next to this one to merge with.".into());
+    }
+    egui::Grid::new("merge").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("Merge in:");
+        let current = f.choices.iter().find(|c| c.0 == f.other).map_or("", |c| c.1.as_str()).to_string();
+        ComboBox::from_id_salt("merge-other").width(300.0).selected_text(current).show_ui(ui, |ui| {
+            for (offset, name) in &f.choices {
+                ui.selectable_value(&mut f.other, *offset, name);
+            }
+        });
+        ui.end_row();
+        ui.label("Into the folder:");
+        ui.text_edit_singleline(&mut f.folder);
+        ui.end_row();
+    });
+    ui.weak(
+        "Its files are copied into this folder, then it is deleted and this partition grows over its space. This \
+         partition needs enough free space for the files.",
+    );
+    Ok(Operation::Merge { disk: f.disk, offset: f.offset, other: f.other, folder: f.folder.clone() })
+}
+
+/// The partitions just before and after `p`, with no other partition between, that can be changed.
+pub fn neighbours<'a>(disk: &'a Disk, p: &Partition) -> Vec<&'a Partition> {
+    let mut sorted: Vec<&Partition> = disk.partitions.iter().collect();
+    sorted.sort_by_key(|q| q.offset);
+    let Some(i) = sorted.iter().position(|q| q.offset == p.offset) else { return Vec::new() };
+    [i.checked_sub(1), Some(i + 1)]
+        .into_iter()
+        .flatten()
+        .filter_map(|j| sorted.get(j).copied())
+        .filter(|q| !is_protected(disk, q))
+        .collect()
 }
 
 fn spec_editor(ui: &mut Ui, spec: &mut FormatSpec) {

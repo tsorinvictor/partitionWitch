@@ -1,11 +1,12 @@
 use eframe::egui::{self, Ui};
+use pw_core::MIB;
 use pw_layout::{PartitionEntry, Style, Table, types::is_hidden};
 use pw_ops::{Operation, WipeMethod, is_protected};
-use pw_win::Disk;
+use pw_win::{Disk, Partition};
 
 use crate::{
     app::{Action, Selection},
-    dialogs::Dialog,
+    dialogs::{Dialog, neighbours},
 };
 
 const PENDING: &str = "Apply or discard the pending changes first.";
@@ -41,7 +42,7 @@ pub fn items(disks: &[Disk], selection: Selection, letters: &[char], pending: bo
                 Action::Open(Dialog::create(disk, offset, size, letters)),
             )]
         }
-        Selection::Partition(d, i) => partition_items(d, i, &disks[d], pending),
+        Selection::Partition(d, i) => partition_items(d, i, &disks[d], letters, pending),
     }
 }
 
@@ -88,7 +89,7 @@ fn disk_items(d: usize, disk: &Disk, pending: bool) -> Vec<Item> {
     items
 }
 
-fn partition_items(d: usize, i: usize, disk: &Disk, pending: bool) -> Vec<Item> {
+fn partition_items(d: usize, i: usize, disk: &Disk, letters: &[char], pending: bool) -> Vec<Item> {
     let p = &disk.partitions[i];
     let (index, offset) = (disk.info.index, p.offset);
     let free = !is_protected(disk, p);
@@ -100,6 +101,14 @@ fn partition_items(d: usize, i: usize, disk: &Disk, pending: bool) -> Vec<Item> 
     let mut items = vec![
         change("Format…", Action::Open(Dialog::format(index, offset))),
         change("Delete", Action::Queue(Operation::Delete { disk: index, offset })),
+        change("Move/resize…", Action::Open(Dialog::resize(disk, p))),
+        change("Split…", Action::Open(Dialog::split(disk, p, letters))),
+        when(
+            free && !neighbours(disk, p).is_empty(),
+            if free { "There is no partition next to this one to merge with." } else { PROTECTED },
+            "Merge…",
+            Action::Open(Dialog::merge(disk, p)),
+        ),
         when(
             fs.is_some(),
             "The file system cannot be read.",
@@ -113,6 +122,16 @@ fn partition_items(d: usize, i: usize, disk: &Disk, pending: bool) -> Vec<Item> 
         change("Change drive letter…", Action::Open(Dialog::Letter { disk: index, offset, letter, current: letter })),
         change("Change serial number…", Action::Open(Dialog::Serial { disk: index, offset, text: serial })),
     ];
+    if offset % MIB != 0 {
+        items.push(match aligned(disk, p) {
+            Some(op) => change("Align to 1 MB", Action::Queue(op)),
+            None => Item {
+                label: "Align to 1 MB",
+                action: None,
+                hint: "There is no free space next to the partition to move it onto a 1 MB boundary.",
+            },
+        });
+    }
     match &p.entry {
         PartitionEntry::Mbr(m) => {
             let hidden = is_hidden(m.type_id);
@@ -170,6 +189,16 @@ fn partition_items(d: usize, i: usize, disk: &Disk, pending: bool) -> Vec<Item> 
         when(!pending, PENDING, "Surface test…", Action::Surface(d, Some(i))),
     ]);
     items
+}
+
+/// Moves the partition to the nearest 1 MB boundary it has free space for, the next one first.
+fn aligned(disk: &Disk, p: &Partition) -> Option<Operation> {
+    let ss = disk.info.sector_size as u64;
+    let (start, end) = disk.table.as_ref().ok()?.room(p.offset / ss, disk.geometry()).ok()?;
+    [p.offset.next_multiple_of(MIB), p.offset / MIB * MIB]
+        .into_iter()
+        .find(|&o| o >= start * ss && o + p.size <= end * ss)
+        .map(|new_offset| Operation::Resize { disk: disk.info.index, offset: p.offset, new_offset, new_size: p.size })
 }
 
 /// The items as a wrapped row of buttons.

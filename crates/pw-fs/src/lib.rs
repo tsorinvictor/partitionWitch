@@ -3,12 +3,16 @@ mod ext;
 mod fat;
 mod format;
 mod ntfs;
+mod resize;
 
 use std::io;
 
 use pw_core::{BlockDevice, MIB};
 
-pub use format::{FormatOptions, check_format, format_exfat, format_fat, set_serial, validate_label};
+pub use format::{
+    FormatOptions, check_format, format_exfat, format_fat, set_partition_offset, set_serial, validate_label,
+};
+pub use resize::{Patch, ResizePlan, apply_patches, check_resize, plan_resize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsKind {
