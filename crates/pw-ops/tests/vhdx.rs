@@ -205,13 +205,23 @@ fn create(disk: u32, offset_mib: u64, size_mib: u64, logical: bool, format: Opti
 /// Plans `ops`, runs them, and checks that the disk ended up as planned, that Windows agrees, and that chkdsk
 /// finds every file system clean.
 fn run_ops(index: u32, ops: &[Operation]) -> Disk {
-    let planned = simulate(&[scan(index)], ops).expect("the plan should be valid").remove(0);
+    run_ops_on(&[index], ops).remove(0)
+}
+
+/// Like `run_ops`, for operations that span the disks `indices`.
+fn run_ops_on(indices: &[u32], ops: &[Operation]) -> Vec<Disk> {
+    let disks: Vec<Disk> = indices.iter().map(|&i| scan(i)).collect();
+    let planned = simulate(&disks, ops).expect("the plan should be valid");
     execute(ops, &mut |_| {}, &AtomicBool::new(false)).expect("the operations should succeed");
     thread::sleep(Duration::from_secs(2));
+    indices.iter().zip(&planned).map(|(&index, planned)| check_as_planned(index, planned)).collect()
+}
+
+fn check_as_planned(index: u32, planned: &Disk) -> Disk {
     flush(index);
     let real = scan(index);
     let layout = |d: &Disk| d.partitions.iter().map(|p| (p.offset, p.size)).collect::<Vec<_>>();
-    assert_eq!(layout(&real), layout(&planned), "partitions");
+    assert_eq!(layout(&real), layout(planned), "partitions");
     for (r, p) in real.partitions.iter().zip(&planned.partitions) {
         let (r_fs, p_fs) = (r.fs.as_ref().unwrap(), p.fs.as_ref().unwrap());
         if p_fs.kind == FsKind::Unknown {
@@ -687,4 +697,115 @@ fn an_interrupted_resize_is_finished_later() {
     let (clean, report) = check_volume(grown.volume.as_ref().expect("a mounted volume"), false).unwrap();
     assert!(clean, "chkdsk found problems:\n{report}");
     assert_matches_windows(d);
+}
+
+fn copy(from: (u32, u64), to: (u32, u64), size: u64, letter: Option<char>) -> Operation {
+    Operation::Copy {
+        from_disk: from.0,
+        from_offset: from.1,
+        disk: to.0,
+        offset: to.1,
+        size,
+        logical: false,
+        letter,
+        every_sector: false,
+    }
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn partitions_are_copied_to_another_disk_keeping_their_files() {
+    let letters = free_letters();
+    let [a, b, c, x, y, z] = letters[letters.len() - 6..] else { panic!("six free drive letters") };
+    let source = TestDisk::create(
+        "copy-from",
+        &format!(
+            "convert gpt\n\
+             create partition primary size=120\nformat quick fs=ntfs label=COPYNTFS\nassign letter={a}\n\
+             create partition primary size=100\nformat quick fs=fat32 label=COPYFAT\nassign letter={b}\n\
+             create partition primary size=80\nformat quick fs=exfat label=COPYEX\nassign letter={c}"
+        ),
+    );
+    let target = TestDisk::create("copy-to", "convert gpt");
+    let (s, t) = (source.index, target.index);
+    scatter_files(a, 40, 1500);
+    scatter_files(b, 50, 1500);
+    scatter_files(c, 40, 1000);
+    let files: Vec<_> = [a, b, c].iter().map(|l| hashes(&format!("{l}:\\"))).collect();
+    let (ntfs, ntfs_size) = labelled(s, "COPYNTFS");
+    let (fat, _) = labelled(s, "COPYFAT");
+    let (ex, ex_size) = labelled(s, "COPYEX");
+
+    let cancel = AtomicBool::new(false);
+    let stop_part_way = &mut |p: pw_ops::Progress| {
+        if p.fraction > 0.0 && p.fraction < 1.0 {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    // diskpart may have made a Microsoft Reserved partition, so the copies go after whatever is there.
+    let before = scan(t).partitions.iter().map(|p| (p.offset, p.size)).collect::<Vec<_>>();
+    let base = before.iter().map(|(o, s)| o + s).max().unwrap_or(0).next_multiple_of(MIB) + MIB;
+    let stopped = execute(&[copy((s, ntfs), (t, base), ntfs_size, None)], stop_part_way, &cancel);
+    assert!(stopped.unwrap_err().contains("not added to the disk"));
+    let after = scan(t).partitions.iter().map(|p| (p.offset, p.size)).collect::<Vec<_>>();
+    assert_eq!(after, before, "a copy cut short leaves nothing in the table");
+
+    // The NTFS copy keeps its size; the FAT32 one grows by half, which needs a larger FAT.
+    run_ops_on(
+        &[s, t],
+        &[
+            copy((s, ntfs), (t, base), ntfs_size, Some(x)),
+            copy((s, fat), (t, base + 125 * MIB), 150 * MIB, Some(y)),
+            copy((s, ex), (t, base + 280 * MIB), ex_size + 20 * MIB, Some(z)),
+        ],
+    );
+    for (letter, files) in [x, y, z].iter().zip(&files) {
+        assert_eq!(&hashes(&format!("{letter}:\\")), files, "files on the copy at {letter}:");
+    }
+    let view = windows_view(t);
+    assert!(view.iter().any(|w| w.label == "COPYFAT" && w.total.is_some_and(|t| t > 140 * MIB)));
+
+    let smaller = copy((s, ntfs), (t, base + 385 * MIB), 10 * MIB, None);
+    assert!(simulate(&[scan(s), scan(t)], &[smaller]).unwrap_err().contains("needs"), "a copy cannot be smaller");
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn a_disk_is_copied_filling_the_other_disk() {
+    let letters = free_letters();
+    let [a, b, x, y] = letters[letters.len() - 4..] else { panic!("four free drive letters") };
+    let source = TestDisk::create(
+        "copydisk-from",
+        &format!(
+            "convert mbr\n\
+             create partition primary size=100\nformat quick fs=fat32 label=DISKFAT\nassign letter={a}\nactive\n\
+             create partition extended size=200\n\
+             create partition logical size=150\nformat quick fs=ntfs label=DISKNTFS\nassign letter={b}"
+        ),
+    );
+    let target = TestDisk::create("copydisk-to", "convert gpt");
+    let (s, t) = (source.index, target.index);
+    scatter_files(a, 40, 1000);
+    scatter_files(b, 40, 1500);
+    let files = [hashes(&format!("{a}:\\")), hashes(&format!("{b}:\\"))];
+
+    let copy_disk = Operation::CopyDisk { from_disk: s, disk: t, fit: true, every_sector: false };
+    let copied = run_ops_on(&[s, t], &[copy_disk]).remove(1);
+    assert_eq!(style(t), "MBR");
+    assert_eq!(copied.partitions.len(), 2);
+    let end = copied.partitions.iter().map(|p| p.offset + p.size).max().unwrap();
+    assert!(end > copied.info.size - 2 * MIB, "the partitions fill the disk");
+    assert_eq!(windows_partition(t, copied.partitions[0].offset, "IsActive"), "True");
+
+    let (fat, _) = labelled(t, "DISKFAT");
+    let (ntfs, _) = labelled(t, "DISKNTFS");
+    run_ops(
+        t,
+        &[
+            Operation::SetLetter { disk: t, offset: fat, letter: Some(x) },
+            Operation::SetLetter { disk: t, offset: ntfs, letter: Some(y) },
+        ],
+    );
+    assert_eq!(hashes(&format!("{x}:\\")), files[0]);
+    assert_eq!(hashes(&format!("{y}:\\")), files[1]);
 }

@@ -290,3 +290,59 @@ fn bitmap_counting_masks_bits_past_the_end() {
     assert_eq!(count_set_bits(&disk, &[(None, 8), (Some(0), 8)], 128).unwrap(), 64);
     assert!(count_set_bits(&disk, &[(Some(0), 1)], 16).is_err());
 }
+
+fn ranges(img: Vec<u8>) -> Option<Vec<(u64, u64)>> {
+    used_ranges(&MemDisk::new(img, 512)).unwrap()
+}
+
+#[test]
+fn used_ranges_cover_structures_and_clusters_in_use() {
+    let p = FatParams { spc: 1, reserved: 1, root_entries: 224, total: 2880, fat_sectors: 9, fat32: false };
+    let mut img = fat_image(&p, b"NO NAME    ");
+    for (n, v) in [(0, 0xFF8), (1, 0xFFF), (2, 3), (3, 4), (4, 0xFFF), (7, 0xFFF)] {
+        set_fat12(&mut img[512..512 + 9 * 512], n, v);
+    }
+    let data = 33 * 512;
+    assert_eq!(ranges(img), Some(vec![(0, data + 3 * 512), (data + 5 * 512, 512)]));
+
+    let p = FatParams { spc: 1, reserved: 32, root_entries: 0, total: 67064, fat_sectors: 516, fat32: true };
+    let mut img = fat_image(&p, b"NO NAME    ");
+    for (n, v) in [(2, 0x0FFF_FFFF), (3, 4), (4, 0x0FFF_FFFF), (100, 0x0FFF_FFF7)] {
+        put32(&mut img, 32 * 512 + n * 4, v);
+    }
+    let data = (32 + 2 * 516) * 512;
+    assert_eq!(ranges(img), Some(vec![(0, data + 3 * 512)]), "bad clusters are left out");
+
+    let mut img = ntfs_image();
+    assert_eq!(ranges(img.clone()), Some(vec![(0, 100 * 4096)]));
+    img.extend([0; 512]);
+    assert_eq!(ranges(img), Some(vec![(0, 100 * 4096), (1024 * 4096, 512)]), "the backup boot sector");
+
+    assert_eq!(ranges(vec![0; 8192]), None);
+}
+
+#[test]
+fn exfat_used_ranges_follow_the_bitmap() {
+    let cluster = 4096;
+    let heap = 256 * 512;
+    let mut img = vec![0u8; heap + 100 * cluster];
+    let b = &mut img[..512];
+    b[3..11].copy_from_slice(b"EXFAT   ");
+    put32(b, 80, 128);
+    put32(b, 84, 8);
+    put32(b, 88, 256);
+    put32(b, 92, 100);
+    put32(b, 96, 4);
+    b[108] = 9;
+    b[109] = 3;
+    for n in 2..=4 {
+        put32(&mut img, 128 * 512 + n * 4, 0xFFFF_FFFF);
+    }
+    let root = heap + 2 * cluster;
+    img[root] = 0x81;
+    put32(&mut img, root + 20, 2);
+    put64(&mut img, root + 24, 13);
+    img[heap..heap + 13].copy_from_slice(&[0xFF, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xF1]);
+    let found = ranges(img).unwrap();
+    assert_eq!(found, vec![(0, heap as u64 + 10 * 4096), (heap as u64 + 96 * 4096, 4096)]);
+}

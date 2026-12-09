@@ -5,10 +5,13 @@ use std::{
 };
 
 use pw_core::{BlockDevice, MIB, Slice, human_size};
-use pw_fs::{FormatOptions, FsKind, Patch, format_exfat, format_fat, plan_resize, set_serial};
+use pw_fs::{
+    FormatOptions, FsKind, Patch, apply_patches, format_exfat, format_fat, plan_resize, set_partition_offset,
+    set_serial, used_ranges,
+};
 use pw_layout::{Geometry, Table, read_table};
 use pw_win::{
-    Disk, Volume, VolumeLock, WinDisk, disk_indices, disk_info, format_ntfs, lock_range, lock_volumes,
+    Disk, Partition, Volume, VolumeLock, WinDisk, disk_indices, disk_info, format_ntfs, lock_range, lock_volumes,
     resize_partition, scan_disk, set_label, set_letter, update_properties, volumes, wait_for_volume,
 };
 use uuid::Uuid;
@@ -16,7 +19,7 @@ use uuid::Uuid;
 use crate::{
     FormatSpec, FsChoice, Operation,
     mover::{self, Journal, MoveJob, Resume, disk_id},
-    plan::{apply, merge_ops, split_ops},
+    plan::{apply, copy_disk_ops, merge_ops, split_ops},
     wipe::wipe,
 };
 
@@ -310,6 +313,108 @@ fn resize_in_place(
     }
 }
 
+/// Copies `len` bytes from `from` to `to` on `dev`, in the order that never overwrites what is still to be copied.
+fn copy_within(dev: &dyn BlockDevice, from: u64, to: u64, len: u64) -> io::Result<()> {
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(4 * MIB);
+        let at = if to > from { len - done - n } else { done };
+        dev.write_at(to + at, &dev.read_vec(from + at, n as usize)?)?;
+        done += n;
+    }
+    Ok(())
+}
+
+/// Copies `source` from `src` into the place `new` has on `disk`, then grows its FAT or exFAT file system to fill
+/// it and records where it starts. Nothing refers to that space until the table is written, so a copy cut short
+/// changes nothing.
+fn copy_data(
+    disk: &WinDisk,
+    src: &dyn BlockDevice,
+    source: &Partition,
+    new: &Partition,
+    every_sector: bool,
+    report: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let from = Slice::new(src, source.offset, source.size);
+    let to = Slice::new(disk, new.offset, new.size);
+    let used = if every_sector { None } else { used_ranges(&from).map_err(text)? };
+    let ranges = used.unwrap_or_else(|| vec![(0, source.size)]);
+    let total = ranges.iter().map(|r| r.1).sum::<u64>().max(1);
+    let mut done = 0;
+    for (at, len) in ranges {
+        let mut copied = 0;
+        while copied < len {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Stopped before the copy was finished, so it was not added to the disk.".into());
+            }
+            let n = (len - copied).min(4 * MIB);
+            to.write_at(at + copied, &from.read_vec(at + copied, n as usize).map_err(text)?).map_err(text)?;
+            copied += n;
+            done += n;
+            report(done as f32 / total as f32);
+        }
+    }
+    let kind = source.fs.as_ref().map_or(FsKind::Unknown, |f| f.kind);
+    if new.size > source.size && matches!(kind, FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 | FsKind::ExFat) {
+        let plan = plan_resize(&Slice::new(disk, new.offset, source.size), new.size).map_err(text)?;
+        relocate(disk, new.offset, &plan.relocate, report, cancel)?;
+        if let Some((from, to_at, len)) = plan.shift {
+            copy_within(&to, from, to_at, len).map_err(text)?;
+        }
+        apply_patches(&to, &plan.patches).map_err(text)?;
+    }
+    set_partition_offset(&to, new.offset / disk.sector_size() as u64).map_err(text)?;
+    disk.flush().map_err(text)
+}
+
+/// Copies the partition at `from_offset` on `src` into the new partition of `planned`, and adds it to the table. An
+/// NTFS copy is added at its old size first, and Windows grows it.
+#[allow(clippy::too_many_arguments)]
+fn copy_partition(
+    disk: &WinDisk,
+    index: u32,
+    fresh: &Disk,
+    planned: &Disk,
+    src: (&dyn BlockDevice, &Disk),
+    from_offset: u64,
+    letter: Option<char>,
+    every_sector: bool,
+    report: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let (src, from) = src;
+    let source = from.partitions.iter().find(|p| p.offset == from_offset).ok_or("The partition is gone.")?;
+    let new = planned
+        .partitions
+        .iter()
+        .find(|p| fresh.partitions.iter().all(|f| f.offset != p.offset))
+        .ok_or("The copy is missing from the plan.")?;
+    {
+        // Held while the data is read, so Windows has written everything out and nothing changes it meanwhile.
+        let _locks = lock(from.info.index, source.offset, source.size)?;
+        copy_data(disk, src, source, new, every_sector, report, cancel)?;
+    }
+    let geo = fresh.geometry();
+    let ss = geo.sector_size as u64;
+    let mut table = planned.table.clone()?;
+    let kind = source.fs.as_ref().map_or(FsKind::Unknown, |f| f.kind);
+    let ntfs_grows = kind == FsKind::Ntfs && new.size > source.size;
+    if ntfs_grows {
+        table.resize(new.offset / ss, new.offset / ss, source.size / ss, geo).map_err(text)?;
+    }
+    write_table(disk, &table, geo)?;
+    if ntfs_grows {
+        mounted(index, new.offset)?;
+        resize_partition(index, new.offset, new.size).map_err(text)?;
+    }
+    match letter {
+        Some(_) => set_letter(&mounted(index, new.offset)?, letter).map_err(text),
+        None => wait_for_volume(index, new.offset).map_or(Ok(()), |v| set_letter(&v, None).map_err(text)),
+    }
+}
+
 /// Copies the files and folders in `from` into a new folder `to`, calling `copied` with the bytes of each file.
 /// At the top, Windows' own folders are left out.
 fn copy_tree(from: &Path, to: &Path, top: bool, copied: &mut dyn FnMut(u64), cancel: &AtomicBool) -> io::Result<()> {
@@ -415,10 +520,17 @@ pub fn resume_move(progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> R
 
 fn run(op: &Operation, report: &mut dyn FnMut(f32), cancel: &AtomicBool) -> Result<(), String> {
     let index = op.disk();
-    let fresh = scan_disk(disk_info(index).map_err(text)?, &volumes());
-    let mut planned = vec![fresh.clone()];
-    apply(&mut planned, op)?;
-    let planned: Disk = planned.pop().unwrap();
+    let all_volumes = volumes();
+    let fresh = scan_disk(disk_info(index).map_err(text)?, &all_volumes);
+    let mut disks = vec![fresh.clone()];
+    if let Operation::Copy { from_disk, .. } | Operation::CopyDisk { from_disk, .. } = op
+        && *from_disk != index
+    {
+        disks.push(scan_disk(disk_info(*from_disk).map_err(text)?, &all_volumes));
+    }
+    let mut planned_disks = disks.clone();
+    apply(&mut planned_disks, op)?;
+    let planned: Disk = planned_disks.swap_remove(0);
     let table = planned.table.clone()?;
     let geo = fresh.geometry();
     let disk = WinDisk::open_writable(index).map_err(text)?;
@@ -515,6 +627,45 @@ fn run(op: &Operation, report: &mut dyn FnMut(f32), cancel: &AtomicBool) -> Resu
             drop(disk);
             for sub in split_ops(&fresh, *offset, *size, format.clone(), *letter)? {
                 run(&sub, report, cancel)?;
+            }
+            Ok(())
+        }
+        Operation::Copy { from_disk, from_offset, letter, every_sector, .. } => {
+            let source_disk = disks.iter().find(|d| d.info.index == *from_disk).unwrap();
+            let other = (*from_disk != index).then(|| WinDisk::open(*from_disk)).transpose().map_err(text)?;
+            let src: &dyn BlockDevice = match &other {
+                Some(d) => d,
+                None => &disk,
+            };
+            copy_partition(
+                &disk,
+                index,
+                &fresh,
+                &planned,
+                (src, source_disk),
+                *from_offset,
+                *letter,
+                *every_sector,
+                report,
+                cancel,
+            )
+        }
+        Operation::CopyDisk { from_disk, fit, every_sector, .. } => {
+            let (table, copies) = copy_disk_ops(&disks, *from_disk, index, *fit, *every_sector)?;
+            {
+                let _locks = lock(index, 0, fresh.info.size)?;
+                // The old table goes completely, GPT backup included, so nothing takes the disk for what it was.
+                disk.fill(0, MIB.min(disk.size()), 0).map_err(text)?;
+                disk.fill(disk.size().saturating_sub(MIB), MIB.min(disk.size()), 0).map_err(text)?;
+                write_table(&disk, &table, geo)?;
+            }
+            drop(disk);
+            let steps = copies.len();
+            for (i, sub) in copies.iter().enumerate() {
+                let mut sub_report = |f: f32| report((i as f32 + f) / steps as f32);
+                run(sub, &mut sub_report, cancel).map_err(|e| {
+                    format!("Disk {index} was emptied and holds only the partitions copied before this one.\n\n{e}")
+                })?;
             }
             Ok(())
         }

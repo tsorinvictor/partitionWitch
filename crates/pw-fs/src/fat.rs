@@ -2,7 +2,7 @@ use std::io;
 
 use pw_core::{BlockDevice, u16_at, u32_at};
 
-use crate::{FsInfo, FsKind, serial_32};
+use crate::{FsInfo, FsKind, Runs, serial_32};
 
 const FAT32_CHUNK_ENTRIES: u64 = 1024 * 1024;
 const MAX_ROOT_CLUSTERS: usize = 4096;
@@ -18,7 +18,7 @@ struct Fat {
     root_cluster: u32,
 }
 
-pub(crate) fn probe(dev: &dyn BlockDevice, bs: &[u8]) -> Option<FsInfo> {
+fn parse(bs: &[u8]) -> Option<Fat> {
     if bs[510] != 0x55 || bs[511] != 0xAA || !matches!(bs[0], 0xEB | 0xE9) {
         return None;
     }
@@ -56,7 +56,7 @@ pub(crate) fn probe(dev: &dyn BlockDevice, bs: &[u8]) -> Option<FsInfo> {
         _ => FsKind::Fat32,
     };
 
-    let fat = Fat {
+    Some(Fat {
         kind,
         cluster_bytes: bps * spc,
         fat_start: reserved * bps,
@@ -65,8 +65,12 @@ pub(crate) fn probe(dev: &dyn BlockDevice, bs: &[u8]) -> Option<FsInfo> {
         data_start: meta_sectors * bps,
         clusters,
         root_cluster: u32_at(bs, 44),
-    };
+    })
+}
 
+pub(crate) fn probe(dev: &dyn BlockDevice, bs: &[u8]) -> Option<FsInfo> {
+    let fat = parse(bs)?;
+    let kind = fat.kind;
     let ext_at = if kind == FsKind::Fat32 { 64 } else { 36 };
     let has_ext_bpb = bs[ext_at + 2] == 0x29;
     let serial = has_ext_bpb.then(|| serial_32(u32_at(bs, ext_at + 3)));
@@ -78,9 +82,27 @@ pub(crate) fn probe(dev: &dyn BlockDevice, bs: &[u8]) -> Option<FsInfo> {
         label: fat.root_label(dev).ok().flatten().or(bpb_label),
         serial,
         cluster_size: Some(fat.cluster_bytes as u32),
-        total_bytes: Some(clusters * fat.cluster_bytes),
+        total_bytes: Some(fat.clusters * fat.cluster_bytes),
         used_bytes: fat.used_clusters(dev).ok().map(|n| n * fat.cluster_bytes),
     })
+}
+
+/// Adds the reserved sectors, FATs and root folder, then the clusters in use, but not bad clusters, which may not
+/// read. Returns where the clusters end.
+pub(crate) fn used_ranges(dev: &dyn BlockDevice, bs: &[u8], runs: &mut Runs) -> io::Result<u64> {
+    let fat = parse(bs).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad FAT boot sector"))?;
+    let bad = match fat.kind {
+        FsKind::Fat12 => 0xFF7,
+        FsKind::Fat16 => 0xFFF7,
+        _ => 0x0FFF_FFF7,
+    };
+    runs.add(0, fat.data_start);
+    fat.for_each_entry(dev, &mut |n, v| {
+        if v != 0 && v != bad {
+            runs.add(fat.data_start + (n - 2) * fat.cluster_bytes, fat.cluster_bytes);
+        }
+    })?;
+    Ok(fat.data_start + fat.clusters * fat.cluster_bytes)
 }
 
 fn short_name(bytes: &[u8]) -> String {
@@ -118,7 +140,8 @@ impl Fat {
         }
     }
 
-    fn used_clusters(&self, dev: &dyn BlockDevice) -> io::Result<u64> {
+    /// Calls `f` with the number and value of each FAT entry for a cluster.
+    fn for_each_entry(&self, dev: &dyn BlockDevice, f: &mut dyn FnMut(u64, u32)) -> io::Result<()> {
         let entries = self.clusters + 2;
         if self.kind != FsKind::Fat32 {
             let bytes = match self.kind {
@@ -126,19 +149,25 @@ impl Fat {
                 _ => entries * 2,
             };
             let fat = dev.read_vec(self.fat_start, bytes as usize)?;
-            return Ok((2..entries).filter(|&n| self.entry(&fat, n) != 0).count() as u64);
+            (2..entries).for_each(|n| f(n, self.entry(&fat, n)));
+            return Ok(());
         }
 
-        let mut used = 0;
         let mut first = 0;
         while first < entries {
             let count = (entries - first).min(FAT32_CHUNK_ENTRIES);
             let chunk = dev.read_vec(self.fat_start + first * 4, count as usize * 4)?;
-            used +=
-                chunk.chunks_exact(4).zip(first..).filter(|(e, n)| *n >= 2 && u32_at(e, 0) & 0x0FFF_FFFF != 0).count()
-                    as u64;
+            for (e, n) in chunk.chunks_exact(4).zip(first..).filter(|(_, n)| *n >= 2) {
+                f(n, u32_at(e, 0) & 0x0FFF_FFFF);
+            }
             first += count;
         }
+        Ok(())
+    }
+
+    fn used_clusters(&self, dev: &dyn BlockDevice) -> io::Result<u64> {
+        let mut used = 0;
+        self.for_each_entry(dev, &mut |_, v| used += (v != 0) as u64)?;
         Ok(used)
     }
 

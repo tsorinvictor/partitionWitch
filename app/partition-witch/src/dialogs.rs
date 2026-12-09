@@ -9,6 +9,9 @@ use pw_ops::{FormatSpec, FsChoice, Operation, WipeMethod, is_protected};
 use pw_win::{Disk, Partition};
 use uuid::Uuid;
 
+use crate::disk_map::free_regions;
+
+const EVERY_SECTOR: &str = "Copy every sector, not just the space the files use (slower)";
 const CLUSTER_SIZES: [u32; 10] = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
 
 #[derive(Clone)]
@@ -57,9 +60,44 @@ pub struct MergeForm {
     folder: String,
 }
 
+/// A free region a copy can go to, trimmed to whole MiB.
+#[derive(Clone)]
+struct Place {
+    disk: u32,
+    start: u64,
+    free_mib: u64,
+    logical: bool,
+    name: String,
+}
+
+#[derive(Clone)]
+pub struct CopyForm {
+    from_disk: u32,
+    from_offset: u64,
+    /// The size of the partition, rounded up to whole MiB.
+    min_mib: u64,
+    places: Vec<Place>,
+    place: usize,
+    size_mib: u64,
+    letter: Option<char>,
+    every_sector: bool,
+}
+
+#[derive(Clone)]
+pub struct CopyDiskForm {
+    from_disk: u32,
+    /// The disks it can be copied onto, by number, with a name to show.
+    choices: Vec<(u32, String)>,
+    disk: u32,
+    fit: bool,
+    every_sector: bool,
+}
+
 #[derive(Clone)]
 pub enum Dialog {
     Create(CreateForm),
+    Copy(CopyForm),
+    CopyDisk(CopyDiskForm),
     Resize(ResizeForm),
     Split(SplitForm),
     Merge(MergeForm),
@@ -82,19 +120,23 @@ fn blank_spec() -> FormatSpec {
     FormatSpec { fs: FsChoice::Ntfs, label: String::new(), cluster_size: None }
 }
 
+/// Whether `[start, end)` lies inside the extended partition of an MBR disk, so a partition there is logical.
+fn in_extended(disk: &Disk, start: u64, end: u64) -> bool {
+    let ss = disk.info.sector_size as u64;
+    match &disk.table {
+        Ok(Table::Mbr(m)) => {
+            m.extended().is_some_and(|e| start >= e.first_lba * ss && end <= (e.first_lba + e.sectors) * ss)
+        }
+        _ => false,
+    }
+}
+
 impl Dialog {
     /// A form for the free region `[offset, offset + size)`, trimmed to whole MiB so partitions stay aligned.
     pub fn create(disk: &Disk, offset: u64, size: u64, letters: &[char]) -> Self {
         let start = offset.next_multiple_of(MIB);
         let end = (offset + size) / MIB * MIB;
         let free_mib = end.saturating_sub(start) / MIB;
-        let extended = match &disk.table {
-            Ok(Table::Mbr(m)) => m.extended().map(|e| {
-                let ss = disk.info.sector_size as u64;
-                (e.first_lba * ss, (e.first_lba + e.sectors) * ss)
-            }),
-            _ => None,
-        };
         Self::Create(CreateForm {
             disk: disk.info.index,
             start,
@@ -102,11 +144,62 @@ impl Dialog {
             mbr: matches!(disk.table, Ok(Table::Mbr(_))),
             before_mib: 0,
             size_mib: free_mib,
-            logical: extended.is_some_and(|(s, e)| start >= s && end <= e),
+            logical: in_extended(disk, start, end),
             format: true,
             spec: blank_spec(),
             letter: letters.first().copied(),
         })
+    }
+
+    /// A form for copying `p` on `from` into free space large enough for it on any of `disks`.
+    pub fn copy(disks: &[Disk], from: &Disk, p: &Partition, letters: &[char]) -> Self {
+        let min_mib = p.size.div_ceil(MIB);
+        let places: Vec<Place> = disks
+            .iter()
+            .filter(|d| {
+                d.info.sector_size == from.info.sector_size && matches!(d.table, Ok(Table::Mbr(_) | Table::Gpt(_)))
+            })
+            .flat_map(|d| free_regions(d).into_iter().map(move |region| (d, region)))
+            .filter_map(|(d, (offset, size))| {
+                let start = offset.next_multiple_of(MIB);
+                let end = (offset + size) / MIB * MIB;
+                let free_mib = end.saturating_sub(start) / MIB;
+                let logical = in_extended(d, start, end);
+                (free_mib >= min_mib + logical as u64).then(|| Place {
+                    disk: d.info.index,
+                    start,
+                    free_mib,
+                    logical,
+                    name: format!(
+                        "Disk {}: {} free at {}",
+                        d.info.index,
+                        human_size(free_mib * MIB),
+                        human_size(start)
+                    ),
+                })
+            })
+            .collect();
+        let size_mib = min_mib + places.first().is_some_and(|p| p.logical) as u64;
+        Self::Copy(CopyForm {
+            from_disk: from.info.index,
+            from_offset: p.offset,
+            min_mib,
+            places,
+            place: 0,
+            size_mib,
+            letter: letters.first().copied(),
+            every_sector: false,
+        })
+    }
+
+    pub fn copy_disk(disks: &[Disk], from: &Disk) -> Self {
+        let choices: Vec<(u32, String)> = disks
+            .iter()
+            .filter(|d| d.info.index != from.info.index && d.info.sector_size == from.info.sector_size)
+            .map(|d| (d.info.index, format!("Disk {}: {} ({})", d.info.index, d.info.model, human_size(d.info.size))))
+            .collect();
+        let disk = choices.first().map_or(from.info.index, |c| c.0);
+        Self::CopyDisk(CopyDiskForm { from_disk: from.info.index, choices, disk, fit: true, every_sector: false })
     }
 
     pub fn resize(disk: &Disk, p: &Partition) -> Self {
@@ -170,6 +263,8 @@ impl Dialog {
     fn title(&self) -> &'static str {
         match self {
             Self::Create(_) => "Create partition",
+            Self::Copy(_) => "Copy partition",
+            Self::CopyDisk(_) => "Copy disk",
             Self::Resize(_) => "Move or resize partition",
             Self::Split(_) => "Split partition",
             Self::Merge(_) => "Merge partitions",
@@ -214,6 +309,8 @@ impl Dialog {
     fn body(&mut self, ui: &mut Ui, letters: &[char]) -> Result<Operation, String> {
         match self {
             Self::Create(f) => create_body(ui, f, letters),
+            Self::Copy(f) => copy_body(ui, f, letters),
+            Self::CopyDisk(f) => copy_disk_body(ui, f),
             Self::Resize(f) => resize_body(ui, f),
             Self::Split(f) => split_body(ui, f, letters),
             Self::Merge(f) => merge_body(ui, f),
@@ -331,6 +428,75 @@ fn create_body(ui: &mut Ui, f: &mut CreateForm, letters: &[char]) -> Result<Oper
         format: f.format.then(|| f.spec.clone()),
         letter: f.letter,
     })
+}
+
+fn copy_body(ui: &mut Ui, f: &mut CopyForm, letters: &[char]) -> Result<Operation, String> {
+    if f.places.is_empty() {
+        return Err(format!("No disk has {} of free space for the copy.", human_size(f.min_mib * MIB)));
+    }
+    egui::Grid::new("copy").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("Copy to:");
+        ComboBox::from_id_salt("copy-place").width(300.0).selected_text(f.places[f.place].name.as_str()).show_ui(
+            ui,
+            |ui| {
+                for (i, place) in f.places.iter().enumerate() {
+                    ui.selectable_value(&mut f.place, i, place.name.as_str());
+                }
+            },
+        );
+        ui.end_row();
+        let place = &f.places[f.place];
+        let min = f.min_mib + place.logical as u64;
+        f.size_mib = f.size_mib.clamp(min, place.free_mib);
+        ui.label("Size:");
+        ui.add(DragValue::new(&mut f.size_mib).range(min..=place.free_mib).suffix(" MB"));
+        ui.end_row();
+        ui.label("Drive letter:");
+        letter_combo(ui, &mut f.letter, letters);
+        ui.end_row();
+    });
+    let place = &f.places[f.place];
+    if place.logical {
+        ui.weak("The copy is a logical partition; the first 1 MB holds its table entry.");
+    }
+    ui.weak(
+        "The copy keeps the partition's type, label and serial number. FAT, exFAT and NTFS copies grow to fill a \
+         larger size.",
+    );
+    ui.checkbox(&mut f.every_sector, EVERY_SECTOR);
+    Ok(Operation::Copy {
+        from_disk: f.from_disk,
+        from_offset: f.from_offset,
+        disk: place.disk,
+        offset: place.start,
+        size: f.size_mib * MIB,
+        logical: place.logical,
+        letter: f.letter,
+        every_sector: f.every_sector,
+    })
+}
+
+fn copy_disk_body(ui: &mut Ui, f: &mut CopyDiskForm) -> Result<Operation, String> {
+    if f.choices.is_empty() {
+        return Err("There is no other disk to copy onto.".into());
+    }
+    egui::Grid::new("copy-disk").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("Copy onto:");
+        let current = f.choices.iter().find(|c| c.0 == f.disk).map_or("", |c| c.1.as_str()).to_string();
+        ComboBox::from_id_salt("copy-disk-target").width(300.0).selected_text(current).show_ui(ui, |ui| {
+            for (index, name) in &f.choices {
+                ui.selectable_value(&mut f.disk, *index, name);
+            }
+        });
+        ui.end_row();
+    });
+    ui.checkbox(&mut f.fit, "Grow the data partitions to fill the disk");
+    ui.checkbox(&mut f.every_sector, EVERY_SECTOR);
+    ui.colored_label(
+        ui.visuals().warn_fg_color,
+        format!("Everything on disk {} is erased and replaced by the copy.", f.disk),
+    );
+    Ok(Operation::CopyDisk { from_disk: f.from_disk, disk: f.disk, fit: f.fit, every_sector: f.every_sector })
 }
 
 /// Sizes are edited in whole MB from the first 1 MB boundary of the room; untouched values keep their exact bytes.

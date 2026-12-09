@@ -14,7 +14,8 @@ enum Segment {
     Free { offset: u64, size: u64 },
 }
 
-fn segments(disk: &Disk) -> Vec<(u64, u64, Segment)> {
+/// The unallocated `(offset, size)` regions of at least 1 MiB on `disk`.
+pub fn free_regions(disk: &Disk) -> Vec<(u64, u64)> {
     let ss = disk.info.sector_size as u64;
     let (start, end) = match &disk.table {
         Ok(Table::Gpt(g)) => (g.first_usable * ss, (g.last_usable + 1) * ss),
@@ -23,16 +24,19 @@ fn segments(disk: &Disk) -> Vec<(u64, u64, Segment)> {
         Err(_) => return Vec::new(),
     };
     let used: Vec<_> = disk.partitions.iter().map(|p| (p.offset, p.size)).collect();
+    free_gaps(&used, start, end, MIB)
+}
+
+fn segments(disk: &Disk) -> Vec<(u64, u64, Segment)> {
+    if disk.table.is_err() {
+        return Vec::new();
+    }
     let mut segs: Vec<_> = disk
         .partitions
         .iter()
         .enumerate()
         .map(|(i, p)| (p.offset, p.size, Segment::Partition(i)))
-        .chain(
-            free_gaps(&used, start, end, MIB)
-                .into_iter()
-                .map(|(offset, size)| (offset, size, Segment::Free { offset, size })),
-        )
+        .chain(free_regions(disk).into_iter().map(|(offset, size)| (offset, size, Segment::Free { offset, size })))
         .collect();
     segs.sort_by_key(|s| s.0);
     segs

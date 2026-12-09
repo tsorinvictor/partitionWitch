@@ -187,6 +187,27 @@ pub enum Operation {
         other: u64,
         folder: String,
     },
+    /// Copies the partition at `from_offset` on `from_disk` into the free region `[offset, offset + size)` on `disk`,
+    /// growing its file system when the copy is larger. A logical copy starts 1 MiB into the region, as with `Create`.
+    /// Only the space the files use is copied, unless `every_sector` is set.
+    Copy {
+        from_disk: u32,
+        from_offset: u64,
+        disk: u32,
+        offset: u64,
+        size: u64,
+        logical: bool,
+        letter: Option<char>,
+        every_sector: bool,
+    },
+    /// Replaces everything on `disk` with copies of the partitions of `from_disk`, at the same places and sizes, or,
+    /// with `fit`, with the data partitions grown in proportion to fill `disk`.
+    CopyDisk {
+        from_disk: u32,
+        disk: u32,
+        fit: bool,
+        every_sector: bool,
+    },
 }
 
 impl Operation {
@@ -213,7 +234,9 @@ impl Operation {
             | Self::RepairGpt { disk }
             | Self::Resize { disk, .. }
             | Self::Split { disk, .. }
-            | Self::Merge { disk, .. } => disk,
+            | Self::Merge { disk, .. }
+            | Self::Copy { disk, .. }
+            | Self::CopyDisk { disk, .. } => disk,
         }
     }
 
@@ -274,6 +297,13 @@ impl Operation {
                 "Merge the partition at {} into {}, as the folder \"{folder}\"",
                 human_size(*other),
                 at(disk, offset)
+            ),
+            Self::Copy { from_disk, from_offset, disk, size, .. } => {
+                format!("Copy {} to disk {disk}, in {} of free space", at(from_disk, from_offset), human_size(*size))
+            }
+            Self::CopyDisk { from_disk, disk, fit, .. } => format!(
+                "Copy disk {from_disk} onto disk {disk}, replacing everything on it{}",
+                if *fit { ", with its partitions grown to fill it" } else { "" }
             ),
         }
     }

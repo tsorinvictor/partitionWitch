@@ -2,9 +2,9 @@
 
 A free, open-source disk and partition manager for Windows, written in Rust.
 
-> **Status: early.** Partition Witch can create, delete, format, move, resize, split, merge and change partitions,
-> and convert disks between MBR and GPT. It cannot copy partitions or convert file systems yet (see
-> [Roadmap](#roadmap)). Back up anything you care about before changing a disk.
+> **Status: early.** Partition Witch can create, delete, format, move, resize, split, merge, copy and change
+> partitions, copy disks, and convert disks between MBR and GPT. It cannot migrate Windows to another disk or convert
+> file systems yet (see [Roadmap](#roadmap)). Back up anything you care about before changing a disk.
 
 ## What it does today
 
@@ -31,6 +31,8 @@ Changing disks:
 - Grow or shrink a FAT12, FAT16, FAT32 or exFAT partition. Partition Witch does this itself: shrinking first copies the files that lie past the new end into free space, and growing makes the FAT larger, moving the data area along when the FAT needs the room. The switch to the new size goes through the same journal as a move, so it can be finished after a crash. A FAT volume stays within the cluster counts its FAT type allows; FAT32, for instance, needs at least 65,525 clusters. Partitions whose contents Partition Witch cannot identify can grow but not shrink; other file systems can be moved but keep their size for now.
 - Split a partition: it shrinks, and a new partition, formatted if you like, takes the space it frees.
 - Merge two neighbouring partitions: the files of one are copied into a folder on the other, then the first is deleted and the second grows over its space. The partition that stays needs enough free space for the files.
+- Copy a partition into free space on the same disk or another one. For FAT, exFAT and NTFS only the space the files use is copied, unless you ask for every sector; other partitions are always copied sector by sector. A larger copy grows its file system to fill the space. The data is copied before the copy enters the partition table, so a copy cut short leaves nothing behind. Partitions Windows runs or starts from cannot be copied yet.
+- Copy a disk onto another, replacing everything on it: the partitions keep their places and sizes, or the data partitions grow in proportion to fill a larger disk. The copy gets new disk and partition IDs, so both disks can stay connected, and an MBR disk keeps its boot code and active partition.
 - Check a file system with Windows' `chkdsk`, and run a surface test that maps unreadable areas.
 - The partition Windows runs from, and the EFI partition it starts from, are protected: only their label can be changed. The disk Windows runs from cannot be converted.
 
@@ -79,7 +81,7 @@ They only ever touch the virtual disks they create, never a real disk. Recent Wi
 2. **Basic operations**: done. Create, delete, format, label, drive letter, active/hidden flags, type ID, wipe, check file system, surface test. Every change is queued and only applied when you press Apply.
 3. **Layout conversions**: done. MBR↔GPT without data loss, GPT repair, alignment check. Dynamic→basic for simple volumes is written but hidden until it is tested on a disk Windows itself made dynamic.
 4. **Move and resize**: written. Move, align, grow or shrink NTFS, FAT and exFAT, split and merge, with a journal so an interrupted move or resize can resume. Being tested on real disks.
-5. **Copy and convert**: copy partition or disk, migrate the OS to a new drive, FAT↔NTFS, change cluster size.
+5. **Copy and convert**: in progress. Copy partition and copy disk are written and being tested. Still to come: migrate the OS to a new drive, FAT/exFAT→NTFS, and changing the cluster size of FAT and exFAT. NTFS→FAT and changing NTFS's cluster size need an NTFS writer of our own, so they come later.
 6. **Recovery and tools**: partition recovery, file recovery, rebuild MBR boot code, disk benchmark.
 7. **Release**: bootable rescue media, installer, documentation.
 
