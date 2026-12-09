@@ -548,3 +548,143 @@ fn damaged_gpt_is_repaired() {
         assert!(gpt.primary_ok && gpt.backup_ok, "after repairing sector {lba}");
     }
 }
+
+/// Fills the volume at `letter` with files of random data in a few folders, then deletes every other one, so the
+/// files left are spread over the whole volume.
+fn scatter_files(letter: char, count: u32, kib: u32) {
+    powershell(&format!(
+        r#"$r = New-Object Random 7
+        foreach ($i in 1..{count}) {{
+            $dir = '{letter}:\d' + ($i % 4) + '\sub'
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $b = New-Object byte[] ({kib} * 1024 + $i)
+            $r.NextBytes($b)
+            [IO.File]::WriteAllBytes($dir + '\f' + $i + '.bin', $b)
+        }}
+        foreach ($i in 1..{count}) {{
+            if ($i % 2 -eq 0) {{ Remove-Item ('{letter}:\d' + ($i % 4) + '\sub\f' + $i + '.bin') }}
+        }}"#
+    ));
+}
+
+/// Every file under `root` by its path below it, with its SHA-256.
+fn hashes(root: &str) -> Vec<(String, String)> {
+    let out = powershell(&format!(
+        "Get-ChildItem -LiteralPath '{root}' -Recurse -File | Get-FileHash | \
+         ForEach-Object {{ $_.Path.Substring({}) + '|' + $_.Hash }}",
+        root.len()
+    ));
+    let mut found: Vec<(String, String)> =
+        out.lines().filter_map(|l| l.trim().split_once('|')).map(|(p, h)| (p.to_string(), h.to_string())).collect();
+    found.sort();
+    found
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn fat32_and_exfat_shrink_and_grow_keeping_their_files() {
+    let letters = free_letters();
+    let (a, b) = (letters[letters.len() - 1], letters[letters.len() - 2]);
+    let disk = TestDisk::create(
+        "fat-resize",
+        &format!(
+            "convert gpt\n\
+             create partition primary size=200\nformat quick fs=fat32 label=FATSIZE\nassign letter={a}\n\
+             create partition primary size=150 offset=267264\nformat quick fs=exfat label=EXSIZE\nassign letter={b}"
+        ),
+    );
+    let d = disk.index;
+    scatter_files(a, 90, 2000);
+    scatter_files(b, 70, 2000);
+    let (fat_files, ex_files) = (hashes(&format!("{a}:\\")), hashes(&format!("{b}:\\")));
+    assert_eq!(fat_files.len(), 45);
+    let (fat, _) = labelled(d, "FATSIZE");
+    let (ex, _) = labelled(d, "EXSIZE");
+
+    run_ops(d, &[resize(d, fat, fat, 150 * MIB), resize(d, ex, ex, 80 * MIB)]);
+    assert_eq!(hashes(&format!("{a}:\\")), fat_files, "FAT32 files after shrinking");
+    assert_eq!(hashes(&format!("{b}:\\")), ex_files, "exFAT files after shrinking");
+
+    // diskpart may put a Microsoft Reserved partition first, so the FAT32 partition grows up to the exFAT one.
+    run_ops(d, &[resize(d, fat, fat, ex - fat), resize(d, ex, ex, 230 * MIB)]);
+    assert_eq!(hashes(&format!("{a}:\\")), fat_files, "FAT32 files after growing");
+    assert_eq!(hashes(&format!("{b}:\\")), ex_files, "exFAT files after growing");
+    let grown = windows_view(d);
+    assert!(grown.iter().any(|w| w.label == "FATSIZE" && w.total.is_some_and(|t| t > 230 * MIB)));
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn a_partition_is_split_and_merged_back() {
+    let letters = free_letters();
+    let (a, b) = (letters[letters.len() - 1], letters[letters.len() - 2]);
+    let disk = TestDisk::create(
+        "split",
+        &format!(
+            "convert gpt\ncreate partition primary size=300\nformat quick fs=exfat label=WHOLE\nassign letter={a}"
+        ),
+    );
+    let d = disk.index;
+    scatter_files(a, 40, 1000);
+    let files = hashes(&format!("{a}:\\"));
+    let (offset, size) = labelled(d, "WHOLE");
+
+    let split = Operation::Split {
+        disk: d,
+        offset,
+        size: 180 * MIB,
+        format: spec(FsChoice::Fat32, "SPLITOFF"),
+        letter: Some(b),
+    };
+    run_ops(d, &[split]);
+    assert_eq!(hashes(&format!("{a}:\\")), files, "files left in the first part");
+    let (second, _) = labelled(d, "SPLITOFF");
+    write_marker(b);
+
+    let merge = Operation::Merge { disk: d, offset, other: second, folder: "From split".into() };
+    let merged = run_ops(d, &[merge]);
+    assert!(merged.partitions.iter().all(|p| p.offset != second), "the split-off partition is gone");
+    assert_eq!(labelled(d, "WHOLE"), (offset, size), "the partition is whole again");
+    assert_eq!(hashes(&format!("{a}:\\")).len(), files.len() + 1);
+    let text = powershell(&format!(r"Get-Content -LiteralPath '{a}:\From split\pw-marker.txt'"));
+    assert_eq!(text.trim(), MARKER);
+}
+
+#[test]
+#[ignore = "needs administrator rights and diskpart"]
+fn an_interrupted_resize_is_finished_later() {
+    let letter = *free_letters().last().expect("a free drive letter");
+    let disk = TestDisk::create(
+        "resize-resume",
+        &format!(
+            "convert gpt\ncreate partition primary size=140\nformat quick fs=fat32 label=GROWME\nassign letter={letter}"
+        ),
+    );
+    let d = disk.index;
+    scatter_files(letter, 60, 2000);
+    let files = hashes(&format!("{letter}:\\"));
+    let (offset, _) = labelled(d, "GROWME");
+
+    // Growing FAT32 this much needs a larger FAT, so the data area moves, which can be stopped half way.
+    let cancel = AtomicBool::new(false);
+    let stop_part_way = &mut |p: pw_ops::Progress| {
+        if p.fraction > 0.0 && p.fraction < 1.0 {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    let stopped = execute(&[resize(d, offset, offset, 400 * MIB)], stop_part_way, &cancel);
+    assert!(stopped.unwrap_err().contains("Stopped in the middle"));
+    let found = interrupted_move().expect("the resize's journal");
+    assert!(found.resumable && found.description.contains("resized"), "{}", found.description);
+    assert!(scan(d).partitions.iter().all(|p| p.offset != offset), "the partition is out of the table meanwhile");
+
+    resume_move(&mut |_| {}, &AtomicBool::new(false)).expect("the resize should finish");
+    assert!(interrupted_move().is_none());
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(labelled(d, "GROWME"), (offset, 400 * MIB));
+    assert_eq!(hashes(&format!("{letter}:\\")), files);
+    let grown = scan(d).partitions.into_iter().find(|p| p.offset == offset).unwrap();
+    let (clean, report) = check_volume(grown.volume.as_ref().expect("a mounted volume"), false).unwrap();
+    assert!(clean, "chkdsk found problems:\n{report}");
+    assert_matches_windows(d);
+}

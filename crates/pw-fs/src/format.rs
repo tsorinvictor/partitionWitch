@@ -12,7 +12,7 @@ const FAT16_ROOT_ENTRIES: u64 = 512;
 const FAT32_RESERVED: u64 = 32;
 const FAT32_BACKUP_BOOT: u64 = 6;
 const MAX_FAT_CLUSTER: u64 = 64 * 1024;
-const EXFAT_BOOT_REGION: u64 = 12;
+pub(crate) const EXFAT_BOOT_REGION: u64 = 12;
 
 #[derive(Clone, Debug, Default)]
 pub struct FormatOptions {
@@ -28,15 +28,15 @@ fn invalid_input(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
 
-fn put16(b: &mut [u8], at: usize, v: u16) {
+pub(crate) fn put16(b: &mut [u8], at: usize, v: u16) {
     b[at..at + 2].copy_from_slice(&v.to_le_bytes());
 }
 
-fn put32(b: &mut [u8], at: usize, v: u32) {
+pub(crate) fn put32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-fn put64(b: &mut [u8], at: usize, v: u64) {
+pub(crate) fn put64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
@@ -263,7 +263,7 @@ pub fn format_fat(dev: &dyn BlockDevice, fat32: bool, opts: &FormatOptions) -> i
     Ok(plan.kind)
 }
 
-fn exfat_checksum(bytes: &[u8], skip: &[usize]) -> u32 {
+pub(crate) fn exfat_checksum(bytes: &[u8], skip: &[usize]) -> u32 {
     bytes
         .iter()
         .enumerate()

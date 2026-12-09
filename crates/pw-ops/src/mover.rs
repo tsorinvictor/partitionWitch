@@ -1,5 +1,5 @@
-//! Moves a partition's data across its disk in chunks. A journal records how far the move got, so a move cut short by
-//! a crash, a power cut or an unplugged cable can be finished later from where it stopped.
+//! Moves a partition's data across its disk in chunks, and resizes file systems. A journal records how far the job
+//! got, so a job cut short by a crash, a power cut or an unplugged cable can be finished later from where it stopped.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -9,27 +9,32 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use pw_core::{BlockDevice, MIB, Slice, u64_at};
-use pw_fs::set_partition_offset;
+use pw_core::{BlockDevice, GIB, MIB, Slice, u64_at};
+use pw_fs::{Patch, apply_patches, set_partition_offset};
 use pw_layout::{Table, read_table};
 
 const CHUNK: u64 = 4 * MIB;
-const MAGIC: &[u8; 8] = b"PWMOVE01";
+const MAGIC: &[u8; 8] = b"PWMOVE02";
 const SLOT_HEADER: u64 = 32;
-const MAX_JOB_BYTES: u64 = 64 * MIB;
-pub(crate) const STOPPED: &str =
-    "Stopped in the middle of moving a partition. Its data is safe, and the move continues when you resume it.";
+const MAX_JOB_BYTES: u64 = GIB;
+pub(crate) const STOPPED: &str = "Stopped in the middle of moving a partition's data. Its data is safe, and the change continues when you resume it.";
 
-/// Moving `len` bytes from `from` to `to` on one disk, and the partition tables to write around it.
+/// Moving a partition from `old` to `new`, both `(offset, size)` on one disk: `len` bytes of data go from `from` to
+/// `to`, then `patches` are written to the partition in its new place, and the partition tables around it all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MoveJob {
     pub disk_size: u64,
     /// The MBR disk signature or GPT disk GUID: disk numbers can change after a restart.
     pub disk_id: u128,
+    pub old: (u64, u64),
+    pub new: (u64, u64),
     pub from: u64,
     pub to: u64,
     pub len: u64,
-    /// The table without the partition, on disk while the data moves, so that nothing mounts it half-moved.
+    pub patches: Vec<Patch>,
+    /// The table as it was, to put back if the job stops before it started.
+    pub before: Vec<(u64, Vec<u8>)>,
+    /// The table without the partition, on disk while the job runs, so that nothing mounts it half done.
     pub without: Vec<(u64, Vec<u8>)>,
     /// The table with the partition in its new place, as `(byte offset, bytes)`.
     pub with: Vec<(u64, Vec<u8>)>,
@@ -72,18 +77,40 @@ fn write_at(file: &File, offset: u64, bytes: &[u8]) -> io::Result<()> {
 
 fn encode(job: &MoveJob) -> Vec<u8> {
     let mut b = Vec::new();
-    for v in [job.disk_size, job.from, job.to, job.len] {
+    for v in [job.disk_size, job.old.0, job.old.1, job.new.0, job.new.1, job.from, job.to, job.len] {
         b.extend(v.to_le_bytes());
     }
     b.extend(job.disk_id.to_le_bytes());
     b.push(job.mounted as u8);
     b.extend(job.letter.map_or(0, u32::from).to_le_bytes());
-    for sectors in [&job.without, &job.with] {
+    for sectors in [&job.before, &job.without, &job.with] {
         b.extend((sectors.len() as u64).to_le_bytes());
         for (offset, bytes) in sectors {
             b.extend(offset.to_le_bytes());
             b.extend((bytes.len() as u64).to_le_bytes());
             b.extend(bytes);
+        }
+    }
+    b.extend((job.patches.len() as u64).to_le_bytes());
+    for patch in &job.patches {
+        match patch {
+            Patch::Write { at, bytes } => {
+                b.push(0);
+                b.extend(at.to_le_bytes());
+                b.extend((bytes.len() as u64).to_le_bytes());
+                b.extend(bytes);
+            }
+            Patch::Zero { at, len } => {
+                b.push(1);
+                b.extend(at.to_le_bytes());
+                b.extend(len.to_le_bytes());
+            }
+            Patch::Copy { from, to, len } => {
+                b.push(2);
+                for v in [from, to, len] {
+                    b.extend(v.to_le_bytes());
+                }
+            }
         }
     }
     b
@@ -106,6 +133,19 @@ impl<'a> Reader<'a> {
         Ok(u64_at(self.take(8)?, 0))
     }
 
+    fn patch(&mut self) -> io::Result<Patch> {
+        Ok(match self.take(1)?[0] {
+            0 => {
+                let at = self.u64()?;
+                let len = self.u64()?;
+                Patch::Write { at, bytes: self.take(len)?.to_vec() }
+            }
+            1 => Patch::Zero { at: self.u64()?, len: self.u64()? },
+            2 => Patch::Copy { from: self.u64()?, to: self.u64()?, len: self.u64()? },
+            _ => return Err(damaged()),
+        })
+    }
+
     fn sectors(&mut self) -> io::Result<Vec<(u64, Vec<u8>)>> {
         (0..self.u64()?)
             .map(|_| {
@@ -119,18 +159,23 @@ impl<'a> Reader<'a> {
 
 fn decode(bytes: &[u8]) -> io::Result<MoveJob> {
     let mut r = Reader { bytes, at: 0 };
-    let (disk_size, from, to, len) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+    let disk_size = r.u64()?;
+    let (old, new) = ((r.u64()?, r.u64()?), (r.u64()?, r.u64()?));
+    let (from, to, len) = (r.u64()?, r.u64()?, r.u64()?);
     let disk_id = u128::from_le_bytes(r.take(16)?.try_into().unwrap());
     let mounted = r.take(1)?[0] != 0;
     let letter = char::from_u32(u32::from_le_bytes(r.take(4)?.try_into().unwrap())).filter(|&c| c != '\0');
-    Ok(MoveJob { disk_size, disk_id, from, to, len, without: r.sectors()?, with: r.sectors()?, mounted, letter })
+    let (before, without, with) = (r.sectors()?, r.sectors()?, r.sectors()?);
+    let patches = (0..r.u64()?).map(|_| r.patch()).collect::<io::Result<_>>()?;
+    Ok(MoveJob { disk_size, disk_id, old, new, from, to, len, patches, before, without, with, mounted, letter })
 }
 
-/// Where an interrupted move had got to: `done` bytes are copied, and `backup` holds the chunk being written then,
-/// if writing it overwrote its own source.
+/// Where an interrupted job had got to: `done` bytes are copied, and `backup` holds the chunk being written then,
+/// if writing it overwrote its own source. Until `started`, the disk may still show the partition as it was.
 pub(crate) struct Resume {
     pub done: u64,
     pub backup: Vec<u8>,
+    pub started: bool,
 }
 
 /// A file holding the job, then two slots that take turns recording progress, so a write cut short in one slot
@@ -140,6 +185,7 @@ pub(crate) struct Journal {
     path: PathBuf,
     slots_at: u64,
     seq: u64,
+    started: bool,
 }
 
 impl Journal {
@@ -154,8 +200,8 @@ impl Journal {
         head.extend(&body);
         head.extend(crc32fast::hash(&body).to_le_bytes());
         write_at(&file, 0, &head)?;
-        let mut journal =
-            Self { file, path: path.to_path_buf(), slots_at: (head.len() as u64).next_multiple_of(4096), seq: 0 };
+        let slots_at = (head.len() as u64).next_multiple_of(4096);
+        let mut journal = Self { file, path: path.to_path_buf(), slots_at, seq: 0, started: false };
         journal.save(0, &[])?;
         Ok(journal)
     }
@@ -181,7 +227,14 @@ impl Journal {
             .filter_map(|k| read_slot(&file, slots_at + k * (SLOT_HEADER + CHUNK)))
             .max_by_key(|(seq, _)| *seq)
             .ok_or_else(damaged)?;
-        Ok(Some((Self { file, path: path.to_path_buf(), slots_at, seq }, job, resume)))
+        let started = resume.started;
+        Ok(Some((Self { file, path: path.to_path_buf(), slots_at, seq, started }, job, resume)))
+    }
+
+    /// Records that the table without the partition is on the disk, so the job has to be finished from now on.
+    pub fn start(&mut self) -> io::Result<()> {
+        self.started = true;
+        self.save(0, &[])
     }
 
     pub fn save(&mut self, done: u64, backup: &[u8]) -> io::Result<()> {
@@ -190,11 +243,12 @@ impl Journal {
         for v in [self.seq, done, backup.len() as u64] {
             slot.extend(v.to_le_bytes());
         }
+        slot.push(self.started as u8);
         let mut crc = crc32fast::Hasher::new();
         crc.update(&slot);
         crc.update(backup);
+        slot.resize(28, 0);
         slot.extend(crc.finalize().to_le_bytes());
-        slot.resize(SLOT_HEADER as usize, 0);
         slot.extend(backup);
         write_at(&self.file, self.slots_at + (self.seq % 2) * (SLOT_HEADER + CHUNK), &slot)?;
         self.file.sync_all()
@@ -214,9 +268,10 @@ fn read_slot(file: &File, at: u64) -> Option<(u64, Resume)> {
     }
     let backup = read_at(file, at + SLOT_HEADER, len).ok()?;
     let mut crc = crc32fast::Hasher::new();
-    crc.update(&header[..24]);
+    crc.update(&header[..25]);
     crc.update(&backup);
-    (crc.finalize().to_le_bytes() == header[24..28]).then_some((seq, Resume { done, backup }))
+    let started = header[24] != 0;
+    (crc.finalize().to_le_bytes() == header[28..32]).then_some((seq, Resume { done, backup, started }))
 }
 
 /// Copies what is left of the move. Chunks go in the order that never overwrites data still to be copied, and each
@@ -265,9 +320,12 @@ pub(crate) fn finished(dev: &dyn BlockDevice, job: &MoveJob) -> io::Result<bool>
     Ok(true)
 }
 
-/// Tells the moved file system where its partition now starts, then writes the table that shows it there.
+/// Writes the patches, tells the file system where its partition now starts, then writes the table that shows it
+/// there.
 pub(crate) fn finish(dev: &dyn BlockDevice, job: &MoveJob) -> io::Result<()> {
-    set_partition_offset(&Slice::new(dev, job.to, job.len), job.to / dev.sector_size() as u64)?;
+    let part = Slice::new(dev, job.new.0, job.new.1);
+    apply_patches(&part, &job.patches)?;
+    set_partition_offset(&part, job.new.0 / dev.sector_size() as u64)?;
     for (offset, bytes) in &job.with {
         dev.write_at(*offset, bytes)?;
     }
@@ -319,9 +377,17 @@ mod tests {
         MoveJob {
             disk_size: from.max(to) + len,
             disk_id: 0x1234,
+            old: (from, len),
+            new: (to, len),
             from,
             to,
             len,
+            patches: vec![
+                Patch::Write { at: 0, bytes: vec![9; 3] },
+                Patch::Zero { at: 512, len: 1024 },
+                Patch::Copy { from: 0, to: 2048, len: 512 },
+            ],
+            before: vec![(0, vec![4; 512])],
             without: vec![(0, vec![1; 512])],
             with: vec![(0, vec![2; 512]), (512, vec![3; 512])],
             mounted: true,
@@ -347,7 +413,7 @@ mod tests {
                 &flaky,
                 &mut journal,
                 &job,
-                Resume { done: 0, backup: Vec::new() },
+                Resume { done: 0, backup: Vec::new(), started: true },
                 &mut |_| {},
                 &AtomicBool::new(false),
             );
@@ -381,14 +447,17 @@ mod tests {
     fn a_damaged_slot_falls_back_to_the_other() {
         let path = journal_path("slots");
         let mut journal = Journal::create(&path, &job(0, MIB, MIB)).unwrap();
+        assert!(!Journal::open(&path).unwrap().unwrap().2.started);
+        journal.start().unwrap();
         journal.save(100, &[7; 16]).unwrap();
         journal.save(200, &[]).unwrap();
         let newest = journal.slots_at + (journal.seq % 2) * (SLOT_HEADER + CHUNK);
         write_at(&journal.file, newest + 8, &[0xFF]).unwrap();
         drop(journal);
 
-        let (journal, _, resume) = Journal::open(&path).unwrap().unwrap();
-        assert_eq!((resume.done, resume.backup), (100, vec![7; 16]));
+        let (journal, read, resume) = Journal::open(&path).unwrap().unwrap();
+        assert_eq!((resume.done, resume.backup, resume.started), (100, vec![7; 16], true));
+        assert_eq!(read, job(0, MIB, MIB), "the job, patches included, reads back as written");
         journal.remove().unwrap();
         assert!(Journal::open(&path).unwrap().is_none());
     }
@@ -398,7 +467,12 @@ mod tests {
         let job = job(MIB, 2 * MIB, MIB);
         let disk = MemDisk::new(vec![0; job.disk_size as usize], 512);
         assert!(!finished(&disk, &job).unwrap());
+        disk.fill(2 * MIB, MIB, 0xAA).unwrap();
         finish(&disk, &job).unwrap();
         assert!(finished(&disk, &job).unwrap());
+        let part = disk.read_vec(2 * MIB, 4096).unwrap();
+        assert_eq!(&part[..4], &[9, 9, 9, 0xAA], "patches go to the partition in its new place");
+        assert!(part[512..1536].iter().all(|&b| b == 0));
+        assert_eq!(part[2048..2560], part[..512]);
     }
 }

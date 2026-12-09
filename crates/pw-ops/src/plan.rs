@@ -1,5 +1,5 @@
 use pw_core::human_size;
-use pw_fs::{FsInfo, FsKind, check_format, validate_label};
+use pw_fs::{FsInfo, FsKind, check_format, check_resize as check_fs_resize, validate_label};
 use pw_layout::{
     NewPartition, PartitionEntry, Table,
     types::{GPT_BASIC_DATA, GPT_EFI_SYSTEM, GPT_WINDOWS_RECOVERY, is_hidden},
@@ -112,6 +112,10 @@ fn check_resize(info: &mut FsInfo, old: &Partition, new_size: u64) -> Result<(),
             info.total_bytes = info.total_bytes.map(|t| (t + new_size).saturating_sub(old.size));
             Ok(())
         }
+        FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 | FsKind::ExFat => {
+            info.total_bytes = Some(check_fs_resize(info, old.size, new_size)?);
+            Ok(())
+        }
         FsKind::Unknown if new_size > old.size => Ok(()),
         FsKind::Unknown => {
             Err("Partition Witch cannot tell what this partition holds, so it can make it larger but not smaller."
@@ -119,6 +123,82 @@ fn check_resize(info: &mut FsInfo, old: &Partition, new_size: u64) -> Result<(),
         }
         kind => Err(format!("Partition Witch cannot resize {} file systems yet. It can move them.", kind.name())),
     }
+}
+
+fn mounted_volume(p: &Partition) -> Option<&Volume> {
+    p.volume.as_ref().filter(|v| !v.guid_path.is_empty())
+}
+
+/// The two steps of a split: shrinking the partition at `offset` to `size`, then creating a partition after it.
+pub(crate) fn split_ops(
+    disk: &Disk,
+    offset: u64,
+    size: u64,
+    format: Option<FormatSpec>,
+    letter: Option<char>,
+) -> Result<[Operation; 2], String> {
+    let p = &disk.partitions[changeable(disk, offset)?];
+    if size == 0 || size >= p.size {
+        return Err("The first part must be smaller than the partition.".into());
+    }
+    let logical = matches!(&p.entry, PartitionEntry::Mbr(m) if m.is_logical());
+    let index = disk.info.index;
+    Ok([
+        Operation::Resize { disk: index, offset, new_offset: offset, new_size: size },
+        Operation::Create { disk: index, offset: offset + size, size: p.size - size, logical, format, letter },
+    ])
+}
+
+/// The steps of a merge once the files are copied: deleting the partition at `other`, then growing the partition at
+/// `offset` over both. Checks that the files can be copied first.
+pub(crate) fn merge_ops(disk: &Disk, offset: u64, other: u64, folder: &str) -> Result<[Operation; 2], String> {
+    let kept = &disk.partitions[changeable(disk, offset)?];
+    let gone = &disk.partitions[changeable(disk, other)?];
+    if offset == other {
+        return Err("Choose another partition to merge.".into());
+    }
+    let folder = folder.trim();
+    if folder.is_empty()
+        || folder.len() > 200
+        || folder.chars().any(char::is_control)
+        || folder.contains(['"', '*', '/', ':', '<', '>', '?', '\\', '|'])
+        || folder.ends_with('.')
+    {
+        return Err("Choose a folder name without \" * / : < > ? \\ | and not ending in a dot.".into());
+    }
+    if mounted_volume(kept).is_none() || mounted_volume(gone).is_none() {
+        return Err(
+            "Windows must have both partitions mounted to copy the files. Apply the pending changes first.".into()
+        );
+    }
+    let (start, end) = (kept.offset.min(gone.offset), (kept.offset + kept.size).max(gone.offset + gone.size));
+    if disk
+        .partitions
+        .iter()
+        .any(|p| p.offset > start && p.offset + p.size < end && ![offset, other].contains(&p.offset))
+    {
+        return Err("Only neighbouring partitions can be merged.".into());
+    }
+    let (Ok(kept_fs), Ok(gone_fs)) = (&kept.fs, &gone.fs) else {
+        return Err("The file systems cannot be read.".into());
+    };
+    let free = kept_fs.total_bytes.zip(kept_fs.used_bytes).map(|(t, u)| t.saturating_sub(u));
+    match (free, gone_fs.used_bytes) {
+        (Some(free), Some(used)) if free > used => {}
+        (Some(free), Some(used)) => {
+            return Err(format!(
+                "The partition to merge holds {}, but the other has only {} free.",
+                human_size(used),
+                human_size(free)
+            ));
+        }
+        _ => return Err("Partition Witch cannot tell how much space the files need.".into()),
+    }
+    let index = disk.info.index;
+    Ok([
+        Operation::Delete { disk: index, offset: other },
+        Operation::Resize { disk: index, offset, new_offset: start, new_size: end - start },
+    ])
 }
 
 fn letters_in(disks: &[Disk]) -> Vec<char> {
@@ -154,6 +234,28 @@ pub fn apply(disks: &mut [Disk], op: &Operation) -> Result<(), String> {
         .iter_mut()
         .find(|d| d.info.index == op.disk())
         .ok_or_else(|| format!("Disk {} was not found.", op.disk()))?;
+    match op {
+        Operation::Split { offset, size, format, letter, .. } => {
+            for sub in split_ops(disk, *offset, *size, format.clone(), *letter)? {
+                apply(disks, &sub)?;
+            }
+            return Ok(());
+        }
+        Operation::Merge { offset, other, folder, .. } => {
+            let moved = disk.partitions[partition_at(disk, *other)?].fs.as_ref().ok().and_then(|f| f.used_bytes);
+            let new_offset = (*offset).min(*other);
+            for sub in merge_ops(disk, *offset, *other, folder)? {
+                apply(disks, &sub)?;
+            }
+            let disk = disks.iter_mut().find(|d| d.info.index == op.disk()).unwrap();
+            let i = partition_at(disk, new_offset)?;
+            if let Ok(fs) = &mut disk.partitions[i].fs {
+                fs.used_bytes = fs.used_bytes.zip(moved).map(|(a, b)| a + b);
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     let geo = disk.geometry();
     let ss = geo.sector_size as u64;
 
@@ -332,6 +434,7 @@ pub fn apply(disks: &mut [Disk], op: &Operation) -> Result<(), String> {
             let table = table_of(disk)?.repair_gpt(geo).map_err(|e| e.to_string())?;
             rebuild(disk, table);
         }
+        Operation::Split { .. } | Operation::Merge { .. } => unreachable!("handled above"),
         Operation::Resize { offset, new_offset, new_size, .. } => {
             let old = disk.partitions[changeable(disk, *offset)?].clone();
             if new_offset % ss != 0 || new_size % ss != 0 {
@@ -521,13 +624,105 @@ mod tests {
         let fat = &moved.unwrap().partitions[0];
         assert_eq!((fat.offset, fat.fs.as_ref().unwrap().kind), (11 * MIB, FsKind::Fat32));
         assert!(with(&[resize(1, 105, 100)]).is_err(), "into the next partition");
-        assert!(with(&[resize(1, 1, 90)]).is_err(), "FAT cannot be resized");
+        assert!(with(&[resize(1, 1, 90)]).is_err(), "a FAT made in the same queue has no known layout yet");
         assert!(with(&[resize(111, 111, 40)]).is_err(), "unknown contents cannot shrink");
         assert_eq!(with(&[resize(111, 111, 80)]).unwrap().partitions[1].size, 80 * MIB);
 
         let ntfs = with(&[resize(201, 201, 50)]).unwrap().partitions.remove(2);
         assert_eq!((ntfs.size, ntfs.volume.unwrap().letter()), (50 * MIB, Some("Q:\\")));
         assert!(with(&[resize(201, 201, 100)]).is_err(), "nothing to change");
+    }
+
+    /// A disk with two neighbouring mounted partitions, as Windows would show them after applying `fs`.
+    fn two_volumes(first: (FsKind, u64, u64), second: (FsKind, u64, u64)) -> Vec<Disk> {
+        let mut disks = simulate(
+            &[disk(1, 500, Table::Uninitialized)],
+            &[Operation::Initialize { disk: 1, style: Style::Gpt }, create(1, 100, None), create(101, 100, None)],
+        )
+        .unwrap();
+        for (p, (kind, total, used)) in disks[0].partitions.iter_mut().zip([first, second]) {
+            p.fs = Ok(FsInfo {
+                kind,
+                label: None,
+                serial: None,
+                cluster_size: Some(4096),
+                total_bytes: Some(total * MIB),
+                used_bytes: Some(used * MIB),
+            });
+            p.volume = Some(Volume {
+                guid_path: format!(r"\\?\Volume{{{}}}\", p.offset),
+                mount_points: Vec::new(),
+                extents: Vec::new(),
+            });
+        }
+        disks
+    }
+
+    #[test]
+    fn fat_and_exfat_resize_within_their_limits() {
+        let disks = two_volumes((FsKind::ExFat, 99, 60), (FsKind::Fat32, 99, 10));
+        let resize = |offset: u64, size: u64| Operation::Resize {
+            disk: 1,
+            offset: offset * MIB,
+            new_offset: offset * MIB,
+            new_size: size * MIB,
+        };
+        let shrunk = simulate(&disks, &[resize(1, 80)]).unwrap().remove(0);
+        assert_eq!(shrunk.partitions[0].fs.as_ref().unwrap().total_bytes, Some(79 * MIB));
+        assert!(simulate(&disks, &[resize(1, 50)]).unwrap_err().contains("holds"));
+        let err = simulate(&disks, &[resize(101, 200)]).unwrap_err();
+        assert!(err.contains("at least"), "FAT32 needs 65525 clusters of 4 KB: {err}");
+    }
+
+    #[test]
+    fn split_makes_a_second_partition_from_the_freed_space() {
+        let disks = two_volumes((FsKind::ExFat, 99, 30), (FsKind::Fat32, 99, 10));
+        let split = |size: u64, letter| Operation::Split {
+            disk: 1,
+            offset: MIB,
+            size: size * MIB,
+            format: Some(spec(FsChoice::ExFat, "second")),
+            letter,
+        };
+        let planned = simulate(&disks, &[split(60, Some('Q'))]).unwrap().remove(0);
+        let mut parts: Vec<_> = planned.partitions.iter().map(|p| (p.offset / MIB, p.size / MIB)).collect();
+        parts.sort_unstable();
+        assert_eq!(parts, vec![(1, 60), (61, 40), (101, 100)]);
+        let second = planned.partitions.iter().position(|p| p.offset == 61 * MIB).unwrap();
+        assert_eq!(planned.partitions[second].fs.as_ref().unwrap().label.as_deref(), Some("second"));
+        assert_eq!(letter(&planned, second), Some("Q:\\"));
+        assert!(simulate(&disks, &[split(20, None)]).is_err(), "the files need more room");
+        assert!(simulate(&disks, &[split(100, None)]).is_err(), "nothing left to split off");
+        let windows = Operation::Split { disk: 1, offset: 101 * MIB, size: 150 * MIB, format: None, letter: None };
+        assert!(simulate(&system_disk(), &[windows]).is_err(), "Windows' own partition");
+    }
+
+    #[test]
+    fn merge_copies_into_a_neighbour_and_takes_its_space() {
+        let merge = |offset: u64, other: u64, folder: &str| Operation::Merge {
+            disk: 1,
+            offset: offset * MIB,
+            other: other * MIB,
+            folder: folder.into(),
+        };
+        let disks = two_volumes((FsKind::Ntfs, 99, 30), (FsKind::Fat32, 99, 10));
+        let merged = simulate(&disks, &[merge(1, 101, "Old D")]).unwrap().remove(0);
+        assert_eq!(merged.partitions.len(), 1);
+        let p = &merged.partitions[0];
+        assert_eq!((p.offset, p.size), (MIB, 200 * MIB));
+        assert_eq!(p.fs.as_ref().unwrap().used_bytes, Some(40 * MIB));
+
+        let leftwards = two_volumes((FsKind::Fat32, 99, 10), (FsKind::Ntfs, 99, 30));
+        let merged = simulate(&leftwards, &[merge(101, 1, "x")]).unwrap().remove(0);
+        assert_eq!((merged.partitions[0].offset, merged.partitions[0].size), (MIB, 200 * MIB));
+
+        assert!(simulate(&disks, &[merge(1, 101, "a/b")]).is_err(), "folder name");
+        assert!(simulate(&disks, &[merge(1, 1, "x")]).is_err(), "itself");
+        let full = two_volumes((FsKind::Ntfs, 99, 95), (FsKind::Fat32, 99, 10));
+        assert!(simulate(&full, &[merge(1, 101, "x")]).unwrap_err().contains("free"));
+        let mut unmounted = disks.clone();
+        unmounted[0].partitions[1].volume = None;
+        assert!(simulate(&unmounted, &[merge(1, 101, "x")]).unwrap_err().contains("mounted"));
     }
 
     #[test]

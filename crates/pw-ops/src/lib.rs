@@ -171,6 +171,22 @@ pub enum Operation {
         new_offset: u64,
         new_size: u64,
     },
+    /// Shrinks the partition at `offset` to `size` and creates a new partition in the space that frees.
+    Split {
+        disk: u32,
+        offset: u64,
+        size: u64,
+        format: Option<FormatSpec>,
+        letter: Option<char>,
+    },
+    /// Copies the files of the partition at `other` into `folder` on the partition at `offset`, deletes `other`,
+    /// and grows the partition at `offset` over the space.
+    Merge {
+        disk: u32,
+        offset: u64,
+        other: u64,
+        folder: String,
+    },
 }
 
 impl Operation {
@@ -195,7 +211,9 @@ impl Operation {
             | Self::ConvertStyle { disk, .. }
             | Self::ToBasic { disk }
             | Self::RepairGpt { disk }
-            | Self::Resize { disk, .. } => disk,
+            | Self::Resize { disk, .. }
+            | Self::Split { disk, .. }
+            | Self::Merge { disk, .. } => disk,
         }
     }
 
@@ -241,10 +259,21 @@ impl Operation {
                 format!("Resize {} to {}", at(disk, offset), human_size(*new_size))
             }
             Self::Resize { disk, offset, new_offset, new_size } => format!(
-                "Move {} to {}, with a size of {}",
+                "Move {} {} by {}, with a size of {}",
                 at(disk, offset),
-                human_size(*new_offset),
+                if new_offset > offset { "right" } else { "left" },
+                human_size(new_offset.abs_diff(*offset)),
                 human_size(*new_size)
+            ),
+            Self::Split { disk, offset, size, .. } => format!(
+                "Split {}, keeping {} in it and making a new partition from the rest",
+                at(disk, offset),
+                human_size(*size)
+            ),
+            Self::Merge { disk, offset, other, folder } => format!(
+                "Merge the partition at {} into {}, as the folder \"{folder}\"",
+                human_size(*other),
+                at(disk, offset)
             ),
         }
     }

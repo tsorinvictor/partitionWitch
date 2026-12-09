@@ -29,6 +29,7 @@ use crate::{
 };
 
 const VOLUME_WAIT: Duration = Duration::from_secs(20);
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 fn check(ok: i32) -> io::Result<()> {
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
@@ -57,7 +58,7 @@ pub fn lock_range(disk: u32, offset: u64, len: u64) -> io::Result<Vec<VolumeLock
         if start >= offset + len || offset >= start + size {
             continue;
         }
-        ioctl(&file, FSCTL_LOCK_VOLUME, &[], 0).map_err(|e| {
+        lock_volume(&file).map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!(
@@ -78,7 +79,7 @@ pub fn lock_volumes(disk: u32) -> io::Result<Vec<VolumeLock>> {
     let mut locks = Vec::new();
     for v in volumes().iter().filter(|v| v.extents.iter().any(|x| x.disk == disk)) {
         let file = open(v.guid_path.trim_end_matches('\\'), Access::ReadWrite)?;
-        ioctl(&file, FSCTL_LOCK_VOLUME, &[], 0).map_err(|e| {
+        lock_volume(&file).map_err(|e| {
             let name = v.letter().unwrap_or(&v.guid_path);
             io::Error::new(
                 e.kind(),
@@ -89,6 +90,19 @@ pub fn lock_volumes(disk: u32) -> io::Result<Vec<VolumeLock>> {
         locks.push(VolumeLock { _file: file });
     }
     Ok(locks)
+}
+
+/// Locks a volume, retrying for a moment: right after a table changes, Windows' own services often have a newly
+/// mounted volume open briefly.
+fn lock_volume(file: &File) -> io::Result<()> {
+    let start = Instant::now();
+    loop {
+        match ioctl(file, FSCTL_LOCK_VOLUME, &[], 0) {
+            Ok(_) => return Ok(()),
+            Err(_) if start.elapsed() < LOCK_WAIT => thread::sleep(Duration::from_millis(250)),
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 pub fn set_label(volume: &Volume, label: &str) -> io::Result<()> {
