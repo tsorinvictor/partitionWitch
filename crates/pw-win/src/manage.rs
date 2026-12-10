@@ -169,6 +169,59 @@ fn run(program: &str, args: &[&str]) -> io::Result<(bool, String)> {
     Ok((out.status.success(), text))
 }
 
+pub(crate) fn powershell(command: &str) -> io::Result<String> {
+    let (ok, output) = run("powershell", &["-NoProfile", "-NonInteractive", "-Command", command])?;
+    if ok { Ok(output) } else { Err(io::Error::other(output.trim().to_string())) }
+}
+
+/// Makes the Windows installed on the volume mounted at `root`, such as `W:\`, give the drive letters and volume
+/// names it gave the volume `old` to the volume `new` instead. Both are identities as its MountedDevices registry
+/// key records them. Returns how many entries changed.
+pub fn retarget_mounted_devices(root: &str, old: &[u8], new: &[u8]) -> io::Result<usize> {
+    let bytes = |b: &[u8]| b.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+    let (old, new) = (bytes(old), bytes(new));
+    let hive = format!("{root}Windows\\System32\\config\\SYSTEM").replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'
+        & reg.exe load HKLM\\PW_MIGRATE '{hive}' | Out-Null
+        if ($LASTEXITCODE -ne 0) {{ throw 'The registry of the copied Windows cannot be loaded.' }}
+        try {{
+            $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('PW_MIGRATE\\MountedDevices', $true)
+            if (-not $k) {{ throw 'The copied Windows has no MountedDevices registry key.' }}
+            $n = 0
+            foreach ($name in $k.GetValueNames()) {{
+                $v = $k.GetValue($name)
+                if ($v -is [byte[]] -and ($v -join ',') -eq '{old}') {{
+                    $k.SetValue($name, [byte[]]({new}), 'Binary')
+                    $n++
+                }}
+            }}
+            $k.Close()
+            $n
+        }} finally {{
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+            & reg.exe unload HKLM\\PW_MIGRATE | Out-Null
+            if ($LASTEXITCODE -ne 0) {{ throw 'The registry of the copied Windows could not be closed.' }}
+        }}"
+    );
+    let output = powershell(&script)?;
+    output
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().parse().ok())
+        .ok_or_else(|| io::Error::other(format!("Unexpected answer from the registry edit: {}", output.trim())))
+}
+
+/// Makes the disk holding the system partition mounted at `system` start the Windows in `windows`, such as
+/// `W:\Windows`, with Windows' own `bcdboot`. Given the system partition, bcdboot leaves the PC's firmware boot
+/// entries alone.
+pub fn make_bootable(windows: &str, system: char, uefi: bool) -> io::Result<()> {
+    let target = format!("{system}:");
+    let (ok, output) = run("bcdboot", &[windows, "/s", &target, "/f", if uefi { "UEFI" } else { "BIOS" }])?;
+    if ok { Ok(()) } else { Err(io::Error::other(format!("bcdboot failed: {}", output.trim()))) }
+}
+
 /// Formats with Windows' own NTFS formatter.
 pub fn format_ntfs(volume: &Volume, label: &str, cluster_size: Option<u32>) -> io::Result<()> {
     let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));

@@ -13,7 +13,10 @@ use windows_sys::Win32::{
     Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE},
     System::{
         IO::DeviceIoControl,
-        Ioctl::{IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_STORAGE_QUERY_PROPERTY},
+        Ioctl::{
+            FSCTL_ALLOW_EXTENDED_DASD_IO, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_LENGTH_INFO,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+        },
     },
 };
 
@@ -186,6 +189,16 @@ impl WinDisk {
     fn open_with(index: u32, access: Access) -> io::Result<Self> {
         let file = open(&drive_path(index), access)?;
         let (size, sector_size) = geometry(&file)?;
+        Ok(Self { file, size, sector_size })
+    }
+
+    /// A volume or snapshot device, such as `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1`, read only. Its
+    /// sectors are those of the disk its volume lies on, of `sector_size` bytes.
+    pub(crate) fn open_device(path: &str, sector_size: u32) -> io::Result<Self> {
+        let file = open(path, Access::Read)?;
+        // Once mounted, reads past the file system's end (NTFS's backup boot sector) fail without this.
+        ioctl(&file, FSCTL_ALLOW_EXTENDED_DASD_IO, &[], 0).ok();
+        let size = u64_at(&ioctl(&file, IOCTL_DISK_GET_LENGTH_INFO, &[], 8)?, 0);
         Ok(Self { file, size, sector_size })
     }
 

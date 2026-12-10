@@ -208,6 +208,13 @@ pub enum Operation {
         fit: bool,
         every_sector: bool,
     },
+    /// Replaces everything on `disk` with the partitions Windows needs to start, from `from_disk`, the disk it runs
+    /// from, and makes `disk` start it. With `fit`, Windows' own partition grows to fill `disk`.
+    MigrateOs {
+        from_disk: u32,
+        disk: u32,
+        fit: bool,
+    },
 }
 
 impl Operation {
@@ -236,7 +243,8 @@ impl Operation {
             | Self::Split { disk, .. }
             | Self::Merge { disk, .. }
             | Self::Copy { disk, .. }
-            | Self::CopyDisk { disk, .. } => disk,
+            | Self::CopyDisk { disk, .. }
+            | Self::MigrateOs { disk, .. } => disk,
         }
     }
 
@@ -304,6 +312,10 @@ impl Operation {
             Self::CopyDisk { from_disk, disk, fit, .. } => format!(
                 "Copy disk {from_disk} onto disk {disk}, replacing everything on it{}",
                 if *fit { ", with its partitions grown to fill it" } else { "" }
+            ),
+            Self::MigrateOs { from_disk, disk, fit } => format!(
+                "Migrate Windows from disk {from_disk} to disk {disk}, replacing everything on it{}",
+                if *fit { ", with Windows' partition grown to fill it" } else { "" }
             ),
         }
     }

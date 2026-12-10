@@ -94,8 +94,18 @@ pub struct CopyDiskForm {
 }
 
 #[derive(Clone)]
+pub struct MigrateForm {
+    from_disk: u32,
+    /// The disks Windows can move to, by number, with a name to show.
+    choices: Vec<(u32, String)>,
+    disk: u32,
+    fit: bool,
+}
+
+#[derive(Clone)]
 pub enum Dialog {
     Create(CreateForm),
+    Migrate(MigrateForm),
     Copy(CopyForm),
     CopyDisk(CopyDiskForm),
     Resize(ResizeForm),
@@ -193,13 +203,15 @@ impl Dialog {
     }
 
     pub fn copy_disk(disks: &[Disk], from: &Disk) -> Self {
-        let choices: Vec<(u32, String)> = disks
-            .iter()
-            .filter(|d| d.info.index != from.info.index && d.info.sector_size == from.info.sector_size)
-            .map(|d| (d.info.index, format!("Disk {}: {} ({})", d.info.index, d.info.model, human_size(d.info.size))))
-            .collect();
+        let choices = other_disks(disks, from);
         let disk = choices.first().map_or(from.info.index, |c| c.0);
         Self::CopyDisk(CopyDiskForm { from_disk: from.info.index, choices, disk, fit: true, every_sector: false })
+    }
+
+    pub fn migrate(disks: &[Disk], from: &Disk) -> Self {
+        let choices = other_disks(disks, from);
+        let disk = choices.first().map_or(from.info.index, |c| c.0);
+        Self::Migrate(MigrateForm { from_disk: from.info.index, choices, disk, fit: true })
     }
 
     pub fn resize(disk: &Disk, p: &Partition) -> Self {
@@ -264,6 +276,7 @@ impl Dialog {
         match self {
             Self::Create(_) => "Create partition",
             Self::Copy(_) => "Copy partition",
+            Self::Migrate(_) => "Migrate Windows to another disk",
             Self::CopyDisk(_) => "Copy disk",
             Self::Resize(_) => "Move or resize partition",
             Self::Split(_) => "Split partition",
@@ -310,6 +323,7 @@ impl Dialog {
         match self {
             Self::Create(f) => create_body(ui, f, letters),
             Self::Copy(f) => copy_body(ui, f, letters),
+            Self::Migrate(f) => migrate_body(ui, f),
             Self::CopyDisk(f) => copy_disk_body(ui, f),
             Self::Resize(f) => resize_body(ui, f),
             Self::Split(f) => split_body(ui, f, letters),
@@ -476,20 +490,55 @@ fn copy_body(ui: &mut Ui, f: &mut CopyForm, letters: &[char]) -> Result<Operatio
     })
 }
 
-fn copy_disk_body(ui: &mut Ui, f: &mut CopyDiskForm) -> Result<Operation, String> {
-    if f.choices.is_empty() {
-        return Err("There is no other disk to copy onto.".into());
-    }
-    egui::Grid::new("copy-disk").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-        ui.label("Copy onto:");
-        let current = f.choices.iter().find(|c| c.0 == f.disk).map_or("", |c| c.1.as_str()).to_string();
-        ComboBox::from_id_salt("copy-disk-target").width(300.0).selected_text(current).show_ui(ui, |ui| {
-            for (index, name) in &f.choices {
-                ui.selectable_value(&mut f.disk, *index, name);
+/// The disks other than `from` that file systems can be copied onto from it, with a name to show.
+fn other_disks(disks: &[Disk], from: &Disk) -> Vec<(u32, String)> {
+    disks
+        .iter()
+        .filter(|d| d.info.index != from.info.index && d.info.sector_size == from.info.sector_size)
+        .map(|d| (d.info.index, format!("Disk {}: {} ({})", d.info.index, d.info.model, human_size(d.info.size))))
+        .collect()
+}
+
+fn disk_combo(ui: &mut Ui, label: &str, disk: &mut u32, choices: &[(u32, String)]) {
+    egui::Grid::new("disk-choice").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label(label);
+        let current = choices.iter().find(|c| c.0 == *disk).map_or("", |c| c.1.as_str()).to_string();
+        ComboBox::from_id_salt("disk-choice").width(300.0).selected_text(current).show_ui(ui, |ui| {
+            for (index, name) in choices {
+                ui.selectable_value(disk, *index, name);
             }
         });
         ui.end_row();
     });
+}
+
+fn migrate_body(ui: &mut Ui, f: &mut MigrateForm) -> Result<Operation, String> {
+    if f.choices.is_empty() {
+        return Err("There is no other disk to migrate Windows to.".into());
+    }
+    disk_combo(ui, "Migrate to:", &mut f.disk, &f.choices);
+    ui.checkbox(&mut f.fit, "Grow the Windows partition to fill the disk");
+    ui.weak(
+        "The EFI system, Microsoft Reserved, Windows and recovery partitions are copied; other partitions stay \
+         behind. The Windows partition is copied from a Volume Shadow Copy snapshot, which keeps temporary data on \
+         it until the copy is done.",
+    );
+    ui.weak(
+        "Afterwards, choose the new disk in your PC's boot menu, or make it the first boot disk in the firmware \
+         settings. Partition Witch does not change the boot order.",
+    );
+    ui.colored_label(
+        ui.visuals().warn_fg_color,
+        format!("Everything on disk {} is erased and replaced by the copy of Windows.", f.disk),
+    );
+    Ok(Operation::MigrateOs { from_disk: f.from_disk, disk: f.disk, fit: f.fit })
+}
+
+fn copy_disk_body(ui: &mut Ui, f: &mut CopyDiskForm) -> Result<Operation, String> {
+    if f.choices.is_empty() {
+        return Err("There is no other disk to copy onto.".into());
+    }
+    disk_combo(ui, "Copy onto:", &mut f.disk, &f.choices);
     ui.checkbox(&mut f.fit, "Grow the data partitions to fill the disk");
     ui.checkbox(&mut f.every_sector, EVERY_SECTOR);
     ui.colored_label(

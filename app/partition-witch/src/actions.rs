@@ -79,6 +79,9 @@ fn disk_items(d: usize, disks: &[Disk], pending: bool) -> Vec<Item> {
         "Copy disk…",
         Action::Open(Dialog::copy_disk(disks, disk)),
     ));
+    if disk.has_system() {
+        items.push(item("Migrate Windows to another disk…", Action::Open(Dialog::migrate(disks, disk))));
+    }
     items.push(when(
         !protected && !disk.partitions.is_empty(),
         hint,

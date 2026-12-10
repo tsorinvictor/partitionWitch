@@ -3,7 +3,7 @@
 A free, open-source disk and partition manager for Windows, written in Rust.
 
 > **Status: early.** Partition Witch can create, delete, format, move, resize, split, merge, copy and change
-> partitions, copy disks, and convert disks between MBR and GPT. It cannot migrate Windows to another disk or convert
+> partitions, copy disks, migrate Windows to another disk, and convert disks between MBR and GPT. It cannot convert
 > file systems yet (see [Roadmap](#roadmap)). Back up anything you care about before changing a disk.
 
 ## What it does today
@@ -33,6 +33,7 @@ Changing disks:
 - Merge two neighbouring partitions: the files of one are copied into a folder on the other, then the first is deleted and the second grows over its space. The partition that stays needs enough free space for the files.
 - Copy a partition into free space on the same disk or another one. For FAT, exFAT and NTFS only the space the files use is copied, unless you ask for every sector; other partitions are always copied sector by sector. A larger copy grows its file system to fill the space. The data is copied before the copy enters the partition table, so a copy cut short leaves nothing behind. Partitions Windows runs or starts from cannot be copied yet.
 - Copy a disk onto another, replacing everything on it: the partitions keep their places and sizes, or the data partitions grow in proportion to fill a larger disk. The copy gets new disk and partition IDs, so both disks can stay connected, and an MBR disk keeps its boot code and active partition.
+- Migrate Windows to another disk, replacing everything on it. The partitions Windows needs to start are copied, packed one after another: the EFI system, Microsoft Reserved, Windows and recovery partitions on GPT, or the active, Windows and recovery partitions on MBR; other partitions stay behind. Windows' own partition, and on MBR the active one, are copied from a Volume Shadow Copy snapshot, since Windows keeps them in use. The Windows partition can grow to fill the disk. Afterwards the copy's registry names its new partition as C:, and Windows' `bcdboot` builds its boot configuration. Given the partition to set up, `bcdboot` leaves the PC's firmware boot entries alone, so you choose the new disk in the boot menu yourself. Partitions encrypted with BitLocker are not migrated, since their copy would not be encrypted, and the target must be large enough without shrinking Windows' partition. A fresh EFI system partition is made on the new disk, so boot loaders of other systems are not copied with it.
 - Check a file system with Windows' `chkdsk`, and run a surface test that maps unreadable areas.
 - The partition Windows runs from, and the EFI partition it starts from, are protected: only their label can be changed. The disk Windows runs from cannot be converted.
 
@@ -62,6 +63,8 @@ cargo test -p pw-ops -- --ignored --test-threads=1
 
 They only ever touch the virtual disks they create, never a real disk. Recent Windows 11 builds can no longer create dynamic disks; there, add `--skip dynamic` to leave out the two tests that need one.
 
+`crates/pw-ops/tests/migrate.rs` migrates a running Windows onto a second disk. It runs only inside a Hyper-V virtual machine, and the file explains how to set one up and start Windows from the copy afterwards.
+
 `crates/pw-ops/tests/usb.rs` holds tests for a spare USB disk, including one where you unplug the disk in the middle of a move. They **erase** the disk whose number you put in `PW_TEST_DISK`, refuse any disk that is not on USB or holds Windows, and are skipped when the variable is not set. The file explains how to run them.
 
 ## Project layout
@@ -81,7 +84,7 @@ They only ever touch the virtual disks they create, never a real disk. Recent Wi
 2. **Basic operations**: done. Create, delete, format, label, drive letter, active/hidden flags, type ID, wipe, check file system, surface test. Every change is queued and only applied when you press Apply.
 3. **Layout conversions**: done. MBR↔GPT without data loss, GPT repair, alignment check. Dynamic→basic for simple volumes is written but hidden until it is tested on a disk Windows itself made dynamic.
 4. **Move and resize**: written. Move, align, grow or shrink NTFS, FAT and exFAT, split and merge, with a journal so an interrupted move or resize can resume. Being tested on real disks.
-5. **Copy and convert**: in progress. Copy partition and copy disk are written and being tested. Still to come: migrate the OS to a new drive, FAT/exFAT→NTFS, and changing the cluster size of FAT and exFAT. NTFS→FAT and changing NTFS's cluster size need an NTFS writer of our own, so they come later.
+5. **Copy and convert**: in progress. Copy partition and copy disk are done; migrating Windows to another disk is done and starts on UEFI (tested in a Hyper-V VM); BIOS/MBR is not tested yet. Still to come: FAT/exFAT→NTFS, and changing the cluster size of FAT and exFAT. NTFS→FAT and changing NTFS's cluster size need an NTFS writer of our own, so they come later.
 6. **Recovery and tools**: partition recovery, file recovery, rebuild MBR boot code, disk benchmark.
 7. **Release**: bootable rescue media, installer, documentation.
 

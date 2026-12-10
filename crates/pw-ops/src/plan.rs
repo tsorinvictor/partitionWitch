@@ -2,7 +2,10 @@ use pw_core::{MIB, human_size};
 use pw_fs::{FsInfo, FsKind, check_format, check_resize as check_fs_resize, validate_label};
 use pw_layout::{
     Geometry, NewPartition, PartitionEntry, Style, Table,
-    types::{GPT_BASIC_DATA, GPT_EFI_SYSTEM, GPT_WINDOWS_RECOVERY, gpt_type_for_mbr, is_hidden, mbr_type_for_gpt},
+    types::{
+        GPT_BASIC_DATA, GPT_EFI_SYSTEM, GPT_MS_RESERVED, GPT_WINDOWS_RECOVERY, gpt_type_for_mbr, is_hidden,
+        mbr_type_for_gpt,
+    },
 };
 use pw_win::{Disk, Partition, Volume, free_letters};
 
@@ -365,6 +368,114 @@ pub(crate) fn copy_disk_ops(
     Ok((table, ops))
 }
 
+/// What a migration does with a partition of the Windows disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// The EFI system partition: made afresh, and filled by bcdboot.
+    Efi,
+    /// The Microsoft Reserved partition, which holds nothing: only its place is kept.
+    Reserved,
+    /// In use while Windows runs, so copied from a Volume Shadow Copy snapshot.
+    Live,
+    /// Copied like any other partition.
+    Copy,
+}
+
+/// A partition a migration takes along, and the place and size its copy gets.
+pub(crate) struct Migrated {
+    pub source: Partition,
+    pub role: Role,
+    pub offset: u64,
+    pub size: u64,
+}
+
+fn is_ntfs_volume(p: &Partition) -> bool {
+    p.volume.is_some() && p.fs.as_ref().is_ok_and(|f| f.kind == FsKind::Ntfs)
+}
+
+/// The partitions Windows needs to start, along the disk: on GPT the EFI system, Microsoft Reserved, Windows and
+/// recovery partitions; on MBR the active partition, Windows' own and recovery partitions.
+fn os_partitions(disk: &Disk) -> Vec<(&Partition, Role)> {
+    let mut parts: Vec<_> = disk
+        .partitions
+        .iter()
+        .filter_map(|p| {
+            let role = match &p.entry {
+                _ if p.is_system => Role::Live,
+                PartitionEntry::Gpt(g) if g.type_guid == GPT_EFI_SYSTEM => Role::Efi,
+                PartitionEntry::Gpt(g) if g.type_guid == GPT_MS_RESERVED => Role::Reserved,
+                PartitionEntry::Gpt(g) if g.type_guid == GPT_WINDOWS_RECOVERY => Role::Copy,
+                // Windows keeps the boot configuration open on the active partition, so it cannot be locked.
+                PartitionEntry::Mbr(m) if m.bootable && is_ntfs_volume(p) => Role::Live,
+                PartitionEntry::Mbr(m) if m.bootable || m.type_id == 0x27 => Role::Copy,
+                _ => return None,
+            };
+            Some((p, role))
+        })
+        .collect();
+    parts.sort_by_key(|(p, _)| p.offset);
+    parts
+}
+
+/// The empty table `disk` starts from when Windows migrates onto it from `from_disk`, and the partitions it takes,
+/// packed from the first 1 MiB on.
+pub(crate) fn migrate_plan(
+    disks: &[Disk],
+    from_disk: u32,
+    disk: u32,
+    fit: bool,
+) -> Result<(Table, Vec<Migrated>), String> {
+    if from_disk == disk {
+        return Err("Choose another disk to migrate Windows to.".into());
+    }
+    let (from, to) = (disk_of(disks, from_disk)?, disk_of(disks, disk)?);
+    if !from.has_system() {
+        return Err(format!("Windows does not run from disk {from_disk}."));
+    }
+    if from.dynamic.is_some() {
+        return Err("Windows runs from a dynamic disk, which Partition Witch cannot migrate.".into());
+    }
+    if from.info.sector_size != to.info.sector_size {
+        return Err(format!(
+            "Disk {from_disk} has sectors of {} bytes and disk {disk} {}, and a file system cannot be copied between \
+             them.",
+            from.info.sector_size, to.info.sector_size
+        ));
+    }
+    let parts = os_partitions(from);
+    if parts.iter().any(|(p, _)| p.fs.as_ref().is_ok_and(|f| f.kind == FsKind::BitLocker)) {
+        return Err("A partition Windows needs is encrypted with BitLocker. Its copy would not be encrypted, so \
+                    Partition Witch does not migrate it."
+            .into());
+    }
+    let table = blank_like(from, to)?;
+    let end = table.usable(to.geometry()).1 * to.info.sector_size as u64;
+    let lay_out = |extra: u64| {
+        let mut cursor = MIB;
+        let placed: Vec<Migrated> = parts
+            .iter()
+            .map(|&(p, role)| {
+                let grow = if p.is_system { extra } else { 0 };
+                let m = Migrated { source: p.clone(), role, offset: cursor.next_multiple_of(MIB), size: p.size + grow };
+                cursor = m.offset + m.size;
+                m
+            })
+            .collect();
+        (placed, cursor)
+    };
+    let (placed, packed_end) = lay_out(0);
+    if packed_end > end {
+        return Err(format!(
+            "Disk {disk} is too small: Windows' partitions need {}.",
+            human_size(packed_end + (to.info.size - end))
+        ));
+    }
+    if !fit {
+        return Ok((table, placed));
+    }
+    Ok((table, lay_out((end - packed_end) / MIB * MIB).0))
+}
+
 fn letters_in(disks: &[Disk]) -> Vec<char> {
     disks.iter().flat_map(|d| &d.partitions).filter_map(|p| p.volume.as_ref()?.letter()?.chars().next()).collect()
 }
@@ -399,6 +510,40 @@ pub fn apply(disks: &mut [Disk], op: &Operation) -> Result<(), String> {
     let source = match op {
         Operation::Copy { from_disk, from_offset, .. } => {
             Some(copy_source(disks, *from_disk, *from_offset, disk_of(disks, op.disk())?.info.sector_size)?)
+        }
+        Operation::MigrateOs { from_disk, disk, fit } => {
+            let (mut table, parts) = migrate_plan(disks, *from_disk, *disk, *fit)?;
+            let target = disks.iter_mut().find(|d| d.info.index == *disk).unwrap();
+            let geo = target.geometry();
+            let ss = geo.sector_size as u64;
+            for m in &parts {
+                let first_lba = add_like(&mut table, &m.source, m.offset / ss, m.size / ss, false, geo)?;
+                if matches!(&m.source.entry, PartitionEntry::Mbr(e) if e.bootable) {
+                    table.set_active(first_lba, true).map_err(|e| e.to_string())?;
+                }
+            }
+            target.dynamic = None;
+            rebuild(target, table);
+            for m in parts {
+                let fs = match m.role {
+                    Role::Efi => {
+                        let kind = check_format(FsKind::Fat32, m.size, geo.sector_size, None)?;
+                        Ok(FsInfo { kind, total_bytes: Some(m.size), used_bytes: Some(0), ..unformatted() })
+                    }
+                    Role::Reserved => Ok(unformatted()),
+                    Role::Live | Role::Copy => {
+                        let mut fs = m.source.fs.clone();
+                        if m.size > m.source.size {
+                            let info = fs.as_mut().map_err(|_| "Windows' file system cannot be read.".to_string())?;
+                            check_resize(info, &m.source, m.size)?;
+                        }
+                        fs
+                    }
+                };
+                let p = target.partitions.iter_mut().find(|p| p.offset == m.offset).unwrap();
+                (p.fs, p.volume) = (fs, None);
+            }
+            return Ok(());
         }
         Operation::CopyDisk { from_disk, disk, fit, every_sector } => {
             let (table, copies) = copy_disk_ops(disks, *from_disk, *disk, *fit, *every_sector)?;
@@ -616,7 +761,10 @@ pub fn apply(disks: &mut [Disk], op: &Operation) -> Result<(), String> {
             let table = table_of(disk)?.repair_gpt(geo).map_err(|e| e.to_string())?;
             rebuild(disk, table);
         }
-        Operation::Split { .. } | Operation::Merge { .. } | Operation::CopyDisk { .. } => {
+        Operation::Split { .. }
+        | Operation::Merge { .. }
+        | Operation::CopyDisk { .. }
+        | Operation::MigrateOs { .. } => {
             unreachable!("handled above")
         }
         Operation::Copy { offset, size, logical, letter, .. } => {
@@ -1071,6 +1219,89 @@ mod tests {
         let copied = simulate(&disks, &[copy_disk]).unwrap().remove(1);
         let end = copied.partitions.iter().map(|p| p.offset + p.size).max().unwrap();
         assert!(end <= 512 * MIB && end > 510 * MIB, "ends at {end}");
+    }
+
+    /// Windows' disk as Windows 11 lays it out, with a data partition between Windows and recovery.
+    fn windows_disk() -> Vec<Disk> {
+        let typed = |offset: u64, type_guid| Operation::SetGptType { disk: 1, offset: offset * MIB, type_guid };
+        let mut disks = simulate(
+            &[disk(1, 1000, Table::Uninitialized)],
+            &[
+                Operation::Initialize { disk: 1, style: Style::Gpt },
+                create(1, 100, Some(spec(FsChoice::Fat32, ""))),
+                typed(1, GPT_EFI_SYSTEM),
+                create(101, 16, None),
+                typed(101, GPT_MS_RESERVED),
+                create(117, 300, Some(spec(FsChoice::Ntfs, "Windows"))),
+                create(417, 200, Some(spec(FsChoice::Ntfs, "Data"))),
+                create(617, 50, Some(spec(FsChoice::Ntfs, ""))),
+                typed(617, GPT_WINDOWS_RECOVERY),
+            ],
+        )
+        .unwrap();
+        let windows = &mut disks[0].partitions[2];
+        windows.is_system = true;
+        windows.volume = Some(Volume {
+            guid_path: r"\\?\Volume{1}\".into(),
+            mount_points: vec![r"C:\".into()],
+            extents: Vec::new(),
+        });
+        disks
+    }
+
+    #[test]
+    fn windows_migrates_with_the_partitions_it_needs() {
+        let disks = with_blank(windows_disk(), 2, 1000);
+        let migrate = |fit| Operation::MigrateOs { from_disk: 1, disk: 2, fit };
+        let layout = |d: &Disk| d.partitions.iter().map(|p| (p.offset / MIB, p.size / MIB)).collect::<Vec<_>>();
+
+        let kept = simulate(&disks, &[migrate(false)]).unwrap().remove(1);
+        assert_eq!(layout(&kept), vec![(1, 100), (101, 16), (117, 300), (417, 50)], "the data partition stays behind");
+        let types: Vec<_> = kept
+            .partitions
+            .iter()
+            .map(|p| match &p.entry {
+                PartitionEntry::Gpt(g) => g.type_guid,
+                PartitionEntry::Mbr(_) => panic!("expected GPT"),
+            })
+            .collect();
+        assert_eq!(types, vec![GPT_EFI_SYSTEM, GPT_MS_RESERVED, GPT_BASIC_DATA, GPT_WINDOWS_RECOVERY]);
+        let kinds: Vec<_> = kept.partitions.iter().map(|p| p.fs.as_ref().unwrap().kind).collect();
+        assert_eq!(kinds, vec![FsKind::Fat32, FsKind::Unknown, FsKind::Ntfs, FsKind::Ntfs]);
+        assert!(kept.partitions.iter().all(|p| p.volume.is_none()), "the copies get no drive letters");
+
+        let filled = simulate(&disks, &[migrate(true)]).unwrap().remove(1);
+        assert_eq!(layout(&filled), vec![(1, 100), (101, 16), (117, 832), (949, 50)], "only Windows grows");
+
+        let small = with_blank(windows_disk(), 2, 400);
+        assert!(simulate(&small, &[migrate(false)]).unwrap_err().contains("too small"));
+        let backwards = Operation::MigrateOs { from_disk: 2, disk: 1, fit: false };
+        assert!(simulate(&disks, &[backwards]).unwrap_err().contains("does not run from disk 2"));
+        let mut locked = windows_disk();
+        locked[0].partitions[2].fs.as_mut().unwrap().kind = FsKind::BitLocker;
+        assert!(simulate(&with_blank(locked, 2, 1000), &[migrate(false)]).unwrap_err().contains("BitLocker"));
+    }
+
+    #[test]
+    fn windows_migrates_from_mbr_with_its_active_partition() {
+        let mut disks = simulate(
+            &[disk(1, 1000, Table::Uninitialized)],
+            &[
+                Operation::Initialize { disk: 1, style: Style::Mbr },
+                create(1, 50, Some(spec(FsChoice::Ntfs, "System Reserved"))),
+                Operation::SetActive { disk: 1, offset: MIB, active: true },
+                create(51, 300, Some(spec(FsChoice::Ntfs, "Windows"))),
+                create(400, 100, Some(spec(FsChoice::Ntfs, "Data"))),
+            ],
+        )
+        .unwrap();
+        disks[0].partitions[1].is_system = true;
+        let disks = with_blank(disks, 2, 1000);
+        let migrated =
+            simulate(&disks, &[Operation::MigrateOs { from_disk: 1, disk: 2, fit: false }]).unwrap().remove(1);
+        let Ok(Table::Mbr(mbr)) = &migrated.table else { panic!("expected MBR") };
+        let parts: Vec<_> = mbr.partitions.iter().map(|p| (p.first_lba / 2048, p.sectors / 2048, p.bootable)).collect();
+        assert_eq!(parts, vec![(1, 50, true), (51, 300, false)]);
     }
 
     #[test]
